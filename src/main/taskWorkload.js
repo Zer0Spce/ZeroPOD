@@ -90,11 +90,11 @@ class TaskWorkload {
   this.stopRequested=false;this.paused=false;this.running=true;TaskWorkload.active=this;
   this.loop().catch(()=>{});return this.snapshot()
  }
- async loop(targetRows=this.rows){try{for(const row of targetRows){if(this.stopRequested)break;while(this.paused&&!this.stopRequested)await new Promise(r=>setTimeout(r,300));if(this.stopRequested)break;if(['completed','manual-needed'].includes(row.status)&&!row.retryRequested)continue;row.status='working';row.error=null;row.manualNote=null;this.save();try{await this.process(row,{replaceExisting:Boolean(row.retryRequested)});row.status='completed';row.completedAt=new Date().toISOString()}catch(e){
+ async loop(targetRows=this.rows){try{for(const row of targetRows){if(this.stopRequested)break;while(this.paused&&!this.stopRequested)await new Promise(r=>setTimeout(r,300));if(this.stopRequested)break;if(['completed','manual-needed'].includes(row.status)&&!row.retryRequested)continue;row.status='working';row.stage='Preparing reference';row.error=null;row.manualNote=null;this.save();try{await this.process(row,{replaceExisting:Boolean(row.retryRequested)});row.status='completed';row.completedAt=new Date().toISOString()}catch(e){
     if(this.mode==='marcin'&&e.code==='MANUAL_NEEDED'){
      row.status='manual-needed';row.manualNote='Manual Needed — '+String(e.message||'Source design not available');row.error=null;
     }else{row.status='failed';row.error=String(e.message||e)}
-   }row.retryRequested=false;this.save()}}finally{this.running=false;this.paused=false;if(TaskWorkload.active===this)TaskWorkload.active=null;this.save()}}
+   }row.stage=null;row.retryRequested=false;this.save()}}finally{this.running=false;this.paused=false;if(TaskWorkload.active===this)TaskWorkload.active=null;this.save()}}
  async process(row,{replaceExisting=false}={}){
   this.assertRow(row);
   const filename=this.mode==='marcin'?(safeTitle(row.no)+' '+safeTitle(row.name)+'.png'):(safe(row.id)+'_'+safe(row.niche)+'.png');
@@ -148,14 +148,16 @@ class TaskWorkload {
   const payload=this.mode==='marcin'
     ? {referencePath:imagePath,sourceUrl:'',reviewNotes:''}
     : {referencePath:imagePath,sourceUrl:reference,reviewNotes:row.difference};
-  let result;try{result=await this.chatgpt.start(payload)}finally{this.chatgpt.buildPrompt=original}
+  const setStage=message=>{if(row.stage!==message){row.stage=message;this.save()}};
+  let result;try{setStage('Submitting ChatGPT generation');result=await this.chatgpt.start(payload)}finally{this.chatgpt.buildPrompt=original}
   row.projectId=result.projectId;this.save();
-  let project;for(let n=0;n<240;n++){project=this.projects.read(result.projectId);if(project.status==='awaiting-review'&&project.generatedImagePath&&fs.existsSync(project.generatedImagePath))break;if(project.status==='chatgpt-recovery-needed')throw Error(project.chatgptError?.message||'Generation failed');await new Promise(r=>setTimeout(r,1500))}
-  if(project.status!=='awaiting-review')throw Error('Image generation timed out');
+  let project;for(let n=0;n<240;n++){project=this.projects.read(result.projectId);setStage(project.automationStep||'Waiting for ChatGPT artwork');if(project.status==='awaiting-review'&&project.generatedImagePath&&fs.existsSync(project.generatedImagePath))break;if(project.status==='chatgpt-recovery-needed')throw Error(project.chatgptError?.message||'Generation failed');await new Promise(r=>setTimeout(r,1500))}
+  if(project.status!=='awaiting-review'||!project.generatedImagePath||!fs.existsSync(project.generatedImagePath))throw Error('Image capture timed out: '+(project.automationStep||'No generated image file'));
+  setStage('Generated artwork saved; preparing Vectorizer');
   const approved=path.join(this.projects.getProjectDir(project.id),'approved.png');await sharp(project.generatedImagePath).png().toFile(approved);
   // The vectorizer checks metadata presence, not SEO validity. This is local-only and never published.
   this.projects.update(project.id,{approvedImagePath:approved,status:'metadata-ready',metadata:{title:this.mode==='marcin'?row.name:row.niche,mainTag:this.mode==='marcin'?(row.mainKeyword||row.name):row.niche,supportingTags:[],description:'Local Task export'}});
-  await this.vectorizer.start(project.id);const exported=await this.exporter.exportPng(project.id);
+  setStage('Vectorizer processing');await this.vectorizer.start(project.id);setStage('Exporting transparent PNG');const exported=await this.exporter.exportPng(project.id);
   // Stage the fully exported design beside the destination. Replacing is atomic:
   // the previous PNG remains untouched until the new export is ready.
   const staged=path.join(this.outputDir,'.task-'+process.pid+'-'+Date.now()+'-'+Math.random().toString(16).slice(2)+'.png');
