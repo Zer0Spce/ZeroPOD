@@ -123,7 +123,77 @@ function readConversationArtwork() {
     cards.push({src:img.currentSrc||img.src||'',width:img.naturalWidth,height:img.naturalHeight,
       ready:true,turnId:hostId,afterUser,owner:turn?.[1]||'',alt:img.alt||''});
   }
-  return {turns, cards, busy, sources: [...document.images].map(img=>img.currentSrc||img.src||'').filter(Boolean)};
+  // Independent rendered-media scan. ChatGPT can change or remove message
+  // roles, and its artwork may be in a shadow root or a CSS image.
+  const elements=[];
+  function scan(root) {
+    for (const node of root.querySelectorAll('*')) {
+      elements.push(node);
+      if(node.shadowRoot)scan(node.shadowRoot);
+    }
+  }
+  scan(document);
+  const composedParent=node=>node.parentElement||node.getRootNode()?.host||null;
+  const ownerRole=node=>{
+    for(let p=node;p;p=composedParent(p)){
+      if(p.matches?.('form,[data-testid="composer"]'))return 'user';
+      const role=p.getAttribute?.('data-message-author-role')||p.getAttribute?.('data-turn');
+      if(role==='user'||role==='assistant')return role;
+    }
+    return '';
+  };
+  const editControls=elements.filter(el=>{
+    if(!visible(el)||ownerRole(el)==='user')return false;
+    const label=String(el.getAttribute('aria-label')||el.getAttribute('title')||
+      (el.childElementCount===0?el.textContent:'')||'').trim();
+    return /^(edit|edit image|download image|save image)$/i.test(label);
+  }).filter(el=>!elements.some(other=>other!==el&&other.contains(el)&&
+    /^(edit|edit image|download image|save image)$/i.test(String(other.getAttribute('aria-label')||other.getAttribute('title')||'').trim())));
+  const lastUser=[...roots].filter(([,role])=>role==='user').at(-1)?.[0];
+  const raw=[];
+  const sources=new Set([...document.images].map(img=>img.currentSrc||img.src||'').filter(Boolean));
+  for (const el of elements) {
+    let src='',width=0,height=0,ready=true,kind='';
+    const tag=el.tagName?.toLowerCase();
+    if(tag==='img'){
+      src=el.currentSrc||el.src||'';width=el.naturalWidth||0;height=el.naturalHeight||0;
+      ready=el.complete&&!/placeholder|loading|generating/i.test(el.alt||'');kind='img';
+    }else if(tag==='image'&&el.namespaceURI==='http://www.w3.org/2000/svg'){
+      src=el.href?.baseVal||el.getAttribute('href')||'';kind='svg-image';
+    }else if(tag==='canvas'){
+      width=el.width;height=el.height;kind='canvas';
+    }else if(el.style?.backgroundImage&&el.style.backgroundImage!=='none'){
+      const match=el.style.backgroundImage.match(/^url\(["']?(.*?)["']?\)$/);
+      src=match?.[1]||'';kind='background';
+    }else continue;
+    if(src)sources.add(src);
+    if(!ready||!visible(el)||ownerRole(el)==='user')continue;
+    const rect=el.getBoundingClientRect();
+    if(rect.width<140||rect.height<140)continue;
+    width=width||Math.round(rect.width);height=height||Math.round(rect.height);
+    const distance=editControls.reduce((best,control)=>{
+      const r=control.getBoundingClientRect();
+      const horizontal=Math.max(0,rect.left-r.right,r.left-rect.right);
+      const vertical=Math.abs((r.top+r.bottom)/2-rect.bottom);
+      return Math.min(best,horizontal+vertical);
+    },Infinity);
+    // A final Edit/Download control close to the media is a stronger
+    // completion signal than a guessed class name or an assistant count.
+    const finalControl=distance<=160;
+    if(kind==='canvas'){
+      if(!finalControl||width<256||height<256)continue;
+      try{src=el.toDataURL('image/png');}catch{continue;}
+    }
+    if(!src||!(/^(https?:|blob:|data:image\/)/i.test(src)))continue;
+    sources.add(src);
+    const afterUser=!lastUser||Boolean(lastUser.compareDocumentPosition(el)&4);
+    raw.push({src,width,height,ready,kind,finalControl,distance,afterUser,
+      owner:ownerRole(el),order:raw.length,turnId:'rendered-artwork'});
+  }
+  return {turns,cards,busy,raw,editCount:editControls.length,
+    imageCount:elements.filter(el=>el.tagName?.toLowerCase()==='img').length,
+    pageKind:location.pathname.startsWith('/c/')?'conversation':location.pathname==='/'?'home':'other',
+    sources:[...sources]};
 }
 
 function createCaptureBaseline(state) {
@@ -133,7 +203,8 @@ function createCaptureBaseline(state) {
     known: [...new Set(state.turns.map(t=>t.id).filter(Boolean))],
     sources: state.sources || [],
     cardCount: (state.cards||[]).length,
-    cardIds: (state.cards||[]).map(c=>c.turnId).filter(Boolean)
+    cardIds: (state.cards||[]).map(c=>c.turnId).filter(Boolean),
+    editCount:state.editCount||0
   };
 }
 
@@ -161,34 +232,106 @@ function verifiedCandidates(state, submission) {
   const lastUser=users.at(-1);
   const newUser=users.length>submission.userCount || (lastUser?.id && !known.has(lastUser.id));
   const newCard=cards.at(-1);
-  if (!newCard || !newCard.afterUser || !eligible(newCard) ||
-      (newCard.turnId && (known.has(newCard.turnId)||submission.cardIds?.includes(newCard.turnId))) ||
-      (lastUser && !newUser && !fresh) ||
-      (!newUser && !fresh && cards.length<=(submission.cardCount||0))) return [];
-  if (latest?.busy) return [];
-  return [{...newCard,turnId:newCard.turnId||'new-final-card'}];
+  if(newCard&&newCard.afterUser&&eligible(newCard)&&
+      !(newCard.turnId&&(known.has(newCard.turnId)||submission.cardIds?.includes(newCard.turnId)))&&
+      (!lastUser||newUser||fresh)&&(newUser||fresh||cards.length>(submission.cardCount||0))&&!latest?.busy)
+    return [{...newCard,turnId:newCard.turnId||'new-final-card'}];
+
+  // No role/card markup is required here. The newest loaded media must be
+  // absent from the before-send baseline, follow the user message when it
+  // exists, and have its own nearby finished-image control.
+  if(latest?.busy)return [];
+  const raw=(state.raw||[]).filter(img=>img.ready&&img.src&&!excluded.has(img.src)&&
+    img.width>=256&&img.height>=256&&img.afterUser&&img.owner!=='user'&&img.finalControl);
+  if(!raw.length)return [];
+  return raw.sort((a,b)=>b.order-a.order||a.distance-b.distance).slice(0,3);
 }
 
+// Inspect the exact submitted browser page and any same-origin child frame.
+// Avoid unrelated tabs, even if they also contain ChatGPT artwork.
+async function inspectPage(page) {
+  const state=await page.evaluate(readConversationArtwork);
+  const frames=typeof page.frames==='function'?page.frames():[];
+  for(const [index,frame] of frames.entries()){
+    if(frame===page.mainFrame?.())continue;
+    const url=frame.url();
+    if(!/^https:\/\/chatgpt\.com(?:\/|$)/i.test(url)&&url!=='about:blank')continue;
+    const child=await frame.evaluate(readConversationArtwork).catch(()=>null);
+    if(!child)continue;
+    state.sources.push(...child.sources);
+    state.raw.push(...child.raw.map(img=>({...img,frameIndex:index,order:state.raw.length+img.order})));
+    state.editCount+=child.editCount;state.imageCount+=child.imageCount;
+    state.busy=state.busy||child.busy;
+  }
+  return state;
+}
+
+const beforeSend=new WeakMap();
 const previousSnapshot = ChatGPTController.prototype.snapshotAssistantState;
 ChatGPTController.prototype.snapshotAssistantState = async function snapshotVerifiedArtwork(page) {
   const baseline = await previousSnapshot.call(this,page);
-  const state = await page.evaluate(readConversationArtwork);
+  const state = await inspectPage(page);
   return {...baseline, artworkSubmission:createCaptureBaseline(state)};
 };
+const previousSend=ChatGPTController.prototype.sendPrompt;
+ChatGPTController.prototype.sendPrompt=async function sendWithArtworkBaseline(page,composer){
+  beforeSend.delete(page);
+  // Capture references/previews present in the composer BEFORE clicking Send,
+  // so a reference re-rendered in the conversation cannot win.
+  const state=await inspectPage(page);
+  const result=await previousSend.call(this,page,composer);
+  beforeSend.set(page,createCaptureBaseline(state));
+  return result;
+};
 
-async function captureCandidates(page, submission) {
-  const state = await page.evaluate(readConversationArtwork).catch(()=>null);
+async function captureCandidates(page, submission, baseline, referencePath) {
+  const state = await inspectPage(page).catch(()=>null);
   if (!state) return {candidates:[],detail:'Browser page inspection failed'};
-  const candidates=verifiedCandidates(state,submission);
+  let candidates=verifiedCandidates(state,submission);
+  const assets=baseline?.networkObserver?.assets||[];
+  // If the current UI renders no readable image source, a NEW finished
+  // image control and one unambiguous transparent post-Send network image
+  // can authorize recovery. The reference and old sources are excluded.
+  if(!candidates.length&&!state.busy&&state.editCount>(submission?.editCount||0)){
+    const excluded=new Set([...(submission?.sources||[]),...state.turns.filter(t=>t.role==='user').flatMap(t=>t.images.map(i=>i.src))]);
+    const matches=[];
+    const hashes=new Set();
+    for(const asset of assets){
+      if(!asset.requestAt||asset.requestAt<(baseline.networkObserver.generationStartedAt||Infinity)||
+         excluded.has(asset.url)||asset.metadata?.width<512||asset.metadata?.height<512||!asset.metadata?.hasAlpha)continue;
+      try{
+        const stats=await sharp(asset.body,{failOn:'error'}).stats();
+        if(stats.isOpaque)continue;
+        const ref=await visuallyMatchesReference(asset.body,referencePath);
+        if(ref.match||!Number.isFinite(ref.difference))continue;
+        const hash=sha256(asset.body);if(hashes.has(hash))continue;hashes.add(hash);
+        matches.push({src:asset.url,width:asset.metadata.width,height:asset.metadata.height,turnId:'finished-network-image',networkOnly:true});
+      }catch{}
+    }
+    if(matches.length===1)candidates=matches;
+  }
   return {candidates,detail:state.busy?'ChatGPT still generating':
-    'Assistant turns '+state.turns.filter(t=>t.role==='assistant').length+', finished cards '+(state.cards||[]).length+', eligible images '+candidates.length};
+    'Page '+state.pageKind+' · images '+state.imageCount+' · Edit controls '+state.editCount+
+    ' · network '+assets.length+' · eligible '+candidates.length};
 }
 
 async function saveCandidate(controller, page, projectId, baseline, candidate) {
   const dir = controller.projects.getProjectDir(projectId);
+  // The displayed asset may live in a same-origin child frame.
+  if(candidate.frameIndex!==undefined&&/^blob:/i.test(candidate.src)){
+    const frame=page.frames()[candidate.frameIndex];
+    const data=await frame.evaluate(async src=>{
+      const response=await fetch(src);
+      if(!response.ok)throw Error('Frame image fetch failed');
+      const bytes=new Uint8Array(await response.arrayBuffer());
+      let binary='';for(let i=0;i<bytes.length;i+=32768)binary+=String.fromCharCode(...bytes.subarray(i,i+32768));
+      return btoa(binary);
+    },candidate.src);
+    return saveVerifiedBytes(controller,dir,Buffer.from(data,'base64'));
+  }
   // Only network bytes matching the verified assistant image URL may be used.
   const asset = baseline.networkObserver?.assets?.find(a=>a.url===candidate.src &&
-    a.metadata?.width===candidate.width && a.metadata?.height===candidate.height);
+    (a.metadata?.width===candidate.width && a.metadata?.height===candidate.height || candidate.kind==='background'||candidate.kind==='svg-image'));
   if (asset?.format?.ext && asset?.format?.mime) {
     const savePath = controller.nextDraftPath(dir,asset.format.ext);
     try {
@@ -276,7 +419,8 @@ async function saveVerifiedBytes(controller,dir,body) {
 ChatGPTController.prototype.captureGeneratedImage = async function captureGeneratedImageGuarded(page, projectId, baseline, step) {
   const project = this.projects.read(projectId);
   const referencePath = project.referencePath;
-  const submission = baseline?.artworkSubmission;
+  const submission = beforeSend.get(page)||baseline?.artworkSubmission;
+  beforeSend.delete(page);
   step('Waiting for a new ChatGPT assistant response');
   const deadline = Date.now() + CAPTURE_TIMEOUT_MS;
   const stableDom = new Map();
@@ -287,7 +431,7 @@ ChatGPTController.prototype.captureGeneratedImage = async function captureGenera
 
   while (Date.now() < deadline) {
     await this.assertNoHumanGate(page);
-    const inspection=await captureCandidates(page,submission);
+    const inspection=await captureCandidates(page,submission,baseline,referencePath);
     const candidates=inspection.candidates.filter(candidate=>!rejected.has(candidate.src));
     {
       const keys = new Set(candidates.map((candidate) => `${candidate.turnId}|${candidate.src}|${candidate.width}x${candidate.height}`));
@@ -306,7 +450,7 @@ ChatGPTController.prototype.captureGeneratedImage = async function captureGenera
           saved = await saveCandidate(this, page, projectId, baseline, candidate);
           const savedBytes = fs.readFileSync(saved.savePath);
           await sharp(savedBytes,{failOn:'error'}).stats();
-          const stillCurrent = (await captureCandidates(page, submission)).candidates.some(image=>
+          const stillCurrent = (await captureCandidates(page, submission,baseline,referencePath)).candidates.some(image=>
             image.turnId===candidate.turnId && image.src===candidate.src && image.width===candidate.width && image.height===candidate.height);
           if (!stillCurrent) {
             fs.rmSync(saved.savePath, { force: true });
@@ -356,7 +500,7 @@ ChatGPTController.prototype.captureGeneratedImage = async function captureGenera
     await wait(320);
   }
 
-  const finalInspection=await captureCandidates(page,submission);
+  const finalInspection=await captureCandidates(page,submission,baseline,referencePath);
   const error = new Error(
     `Image capture timed out. ${finalInspection.detail}. ${warnedReference?'Reference image rejected. ':''}${lastError ? lastError.message : 'No verified artwork bytes received.'}`
   );

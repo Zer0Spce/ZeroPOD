@@ -93,7 +93,7 @@ function assert(condition, message) {
     // Exercise actual browser selectors with the newer data-turn markup:
     // the rendered artwork is a sibling of the inner assistant role node.
     const { JSDOM } = require('jsdom');
-    const dom = new JSDOM('<main><article data-turn="assistant" data-testid="conversation-turn-1"><img src="https://example.test/old.png"></article></main>');
+    const dom = new JSDOM('<main><article data-turn="assistant" data-testid="conversation-turn-1"><img src="https://example.test/old.png"></article></main>',{url:'https://chatgpt.com/c/test'});
     const win = dom.window;
     const main = win.document.querySelector('main');
     function readyImages() {
@@ -108,8 +108,9 @@ function assert(condition, message) {
         el.getBoundingClientRect = () => ({width:300,height:400});
       }
     }
-    const previousDocument = global.document, previousStyle = global.getComputedStyle;
+    const previousDocument = global.document, previousStyle = global.getComputedStyle, previousLocation=global.location;
     global.document = win.document;
+    global.location=win.location;
     global.getComputedStyle = win.getComputedStyle.bind(win);
     try {
       readyImages();
@@ -178,6 +179,26 @@ function assert(condition, message) {
       main.querySelector('[data-testid="conversation-turn-4"]').remove();
       main.append(oldAssistant);
       readyImages();
+      // Reproduce the user's exact reported condition: zero recognized
+      // assistant turns and zero old-style cards, but a finished raw image.
+      const priorMarkup=main.innerHTML;
+      main.innerHTML='<div><img src="https://example.test/old.png"></div><div><img src="https://example.test/reference.png"></div>';
+      readyImages();
+      const rawBaseline=createCaptureBaseline(readConversationArtwork());
+      main.insertAdjacentHTML('beforeend','<section><img src="https://example.test/raw.png"><img src="https://example.test/partial.png"><span role="button">Edit</span></section>');
+      readyImages();
+      for(const el of win.document.querySelectorAll('*'))el.getBoundingClientRect=()=>({left:0,right:300,top:0,bottom:400,width:300,height:400});
+      const rawState=readConversationArtwork();
+      assert(rawState.turns.length===0&&rawState.cards.length===0,'fixture must have zero assistant turns and legacy cards');
+      assert(verifiedCandidates(rawState,rawBaseline)[0]?.src.endsWith('/raw.png'),'finished artwork is discoverable without assistant/card selectors');
+      controller.saveGeneratedAsset=async(_page,src)=>{
+        assert(src.endsWith('/raw.png'),'must download the new raw artwork only');
+        const file=path.join(root,'raw.png');fs.writeFileSync(file,generated);
+        return {savePath:file,metadata:await sharp(generated).metadata(),mime:'image/png'};
+      };
+      const rawCapture=await ChatGPTController.prototype.captureGeneratedImage.call(controller,page,'test',{artworkSubmission:rawBaseline},()=>{});
+      assert(fs.readFileSync(rawCapture.path).equals(generated),'raw image capture must save exact artwork');
+      main.innerHTML=priorMarkup;readyImages();
       // Verify the exact-source network fallback, even when direct fetch is unavailable.
       controller.nextDraftPath=()=>path.join(root,'network.png');
       controller.saveGeneratedAsset=async()=>{throw Error('signed URL expired');};
@@ -192,6 +213,7 @@ function assert(condition, message) {
       );
       assert(fs.readFileSync(network.path).equals(generated),'network fallback must match the assistant image URL');
     } finally {
+      if(previousLocation===undefined)delete global.location;else global.location=previousLocation;
       if(previousDocument===undefined)delete global.document;else global.document=previousDocument;
       if(previousStyle===undefined)delete global.getComputedStyle;else global.getComputedStyle=previousStyle;
       win.close();
