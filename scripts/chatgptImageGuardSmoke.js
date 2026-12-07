@@ -152,6 +152,32 @@ function assert(condition, message) {
       assert(updates.some(p=>p.status==='awaiting-review'&&p.generatedImagePath===savedPath),
         'verified artwork should reach review');
       assert(fs.readFileSync(savedPath).equals(generated),'saved bytes must be generated artwork');
+      // Current UI may expose only the completed image card and its Edit
+      // action, without an assistant role marker around the artwork.
+      const oldAssistant=main.querySelector('[data-testid="conversation-turn-3"]');
+      oldAssistant.remove();
+      main.insertAdjacentHTML('beforeend','<article data-testid="conversation-turn-4"><div><img src="https://example.test/card.png"><button>Edit</button></div></article>');
+      readyImages();
+      const cardCandidates=verifiedCandidates(readConversationArtwork(),submission);
+      assert(cardCandidates.length===1&&cardCandidates[0].src.endsWith('/card.png'),'new completed card is eligible without an assistant role');
+      const user=main.querySelector('[data-turn="user"]');
+      user.innerHTML='<div><img src="https://example.test/reference.png"><button>Edit</button></div>';
+      readyImages();
+      assert(verifiedCandidates(readConversationArtwork(),submission).every(x=>!x.src.endsWith('/reference.png')),'user card must be excluded');
+      // Mock Chrome DevTools returning cached image bytes, not a fresh HTTP request.
+      controller.nextDraftPath=()=>path.join(root,'cached.png');
+      page.context=()=>({newCDPSession:async()=>({
+        send:async method=>method==='Page.getResourceTree'?{frameTree:{frame:{id:'main'},resources:[{url:'https://example.test/card.png'}]}}:
+          method==='Page.getResourceContent'?{base64Encoded:true,content:generated.toString('base64')}:{},
+        detach:async()=>{}
+      })});
+      controller.saveGeneratedAsset=async()=>{throw Error('direct fetch unavailable');};
+      const cached=await ChatGPTController.prototype.captureGeneratedImage.call(controller,page,'test',{artworkSubmission:submission},()=>{});
+      assert(fs.readFileSync(cached.path).equals(generated),'browser cache must recover the actual finished artwork');
+      delete page.context;
+      main.querySelector('[data-testid="conversation-turn-4"]').remove();
+      main.append(oldAssistant);
+      readyImages();
       // Verify the exact-source network fallback, even when direct fetch is unavailable.
       controller.nextDraftPath=()=>path.join(root,'network.png');
       controller.saveGeneratedAsset=async()=>{throw Error('signed URL expired');};
