@@ -96,7 +96,33 @@ function readConversationArtwork() {
       [...root.querySelectorAll(busySelector)].some(visible) };
   });
   const busy = [...document.querySelectorAll('button[data-testid="stop-button"],button[aria-label*="stop generating" i],button[aria-label*="stop streaming" i],button[aria-label="Stop response" i],button[aria-label*="cancel generation" i]')].some(visible);
-  return {turns, busy, sources: [...document.images].map(img=>img.currentSrc||img.src||'').filter(Boolean)};
+  // Some ChatGPT builds mount the finished image in a separate image card.
+  // Identify it by its own Edit/Download control, never by global toolbar text.
+  const cards = [];
+  for (const img of document.images) {
+    if (!img.complete || img.naturalWidth < 256 || img.naturalHeight < 256 || !visible(img)) continue;
+    if (img.closest('form,[data-testid="composer"],[data-message-author-role="user"],[data-turn="user"]')) continue;
+    let card = null;
+    for (let node=img.parentElement, depth=0; node && depth<7; node=node.parentElement, depth++) {
+      if (node.matches('main,body,html') || node.querySelectorAll('img').length!==1 ||
+          node.querySelector('[data-message-author-role="user"],[data-turn="user"]')) break;
+      const buttons = [...node.querySelectorAll('button,a[download]')];
+      if (buttons.some(b=>/^(edit|edit image|download|download image|save image)$/i.test(
+        String(b.getAttribute('aria-label')||b.getAttribute('title')||b.innerText||b.textContent||'').trim()) || b.hasAttribute('download'))) {
+        card=node; break;
+      }
+    }
+    if (!card) continue;
+    const turn = [...roots].find(([root])=>root.contains(img));
+    if (turn?.[1]==='user') continue;
+    const host=img.closest('[data-testid^="conversation-turn-"],article,[data-turn]') || card;
+    const hostId=host.getAttribute('data-message-id')||host.getAttribute('data-testid')||host.querySelector('[data-message-id]')?.getAttribute('data-message-id')||'';
+    const lastUser=[...roots].filter(([,role])=>role==='user').at(-1)?.[0];
+    const afterUser=!lastUser || Boolean(lastUser.compareDocumentPosition(img)&4);
+    cards.push({src:img.currentSrc||img.src||'',width:img.naturalWidth,height:img.naturalHeight,
+      ready:true,turnId:hostId,afterUser,owner:turn?.[1]||'',alt:img.alt||''});
+  }
+  return {turns, cards, busy, sources: [...document.images].map(img=>img.currentSrc||img.src||'').filter(Boolean)};
 }
 
 function createCaptureBaseline(state) {
@@ -104,7 +130,9 @@ function createCaptureBaseline(state) {
     assistantCount: state.turns.filter(t=>t.role==='assistant').length,
     userCount: state.turns.filter(t=>t.role==='user').length,
     known: [...new Set(state.turns.map(t=>t.id).filter(Boolean))],
-    sources: state.sources || []
+    sources: state.sources || [],
+    cardCount: (state.cards||[]).length,
+    cardIds: (state.cards||[]).map(c=>c.turnId).filter(Boolean)
   };
 }
 
@@ -113,17 +141,31 @@ function verifiedCandidates(state, submission) {
   const assistants = state.turns.filter(t=>t.role==='assistant');
   const users = state.turns.filter(t=>t.role==='user');
   const latest = assistants.at(-1);
-  if (!latest || latest.busy || (users.length && users.at(-1).index > latest.index)) return [];
   const known = new Set(submission.known);
-  if (latest.id && known.has(latest.id)) return [];
-  if (assistants.length <= submission.assistantCount &&
-      !(latest.id && known.size && users.length && users.at(-1).id && !known.has(users.at(-1).id))) return [];
   const excluded = new Set(submission.sources);
-  for (const turn of state.turns) if (turn !== latest)
+  for (const turn of state.turns) if (turn !== latest || turn.role==='user')
     for (const image of turn.images) excluded.add(image.src);
-  return latest.images.filter(img=>img.ready && img.src && img.width>=384 && img.height>=384 && !excluded.has(img.src))
-    .map(img=>({...img, turnId:latest.id || 'assistant-'+latest.index}))
-    .sort((a,b)=>b.width*b.height-a.width*a.height);
+  const fresh = latest && !latest.busy && (!users.length || users.at(-1).index < latest.index) &&
+    (!latest.id || !known.has(latest.id)) &&
+    (assistants.length > submission.assistantCount ||
+      (latest.id && known.size && users.length && users.at(-1).id && !known.has(users.at(-1).id)));
+  const eligible = img=>img.ready && img.src && img.width>=256 && img.height>=256 && !excluded.has(img.src);
+  const primary = fresh ? latest.images.filter(eligible).map(img=>({...img,turnId:latest.id||'assistant-'+latest.index})) : [];
+  if(primary.length) return primary.sort((a,b)=>b.width*b.height-a.width*a.height);
+
+  // A completed image card is independent evidence when role markup changed.
+  // Require a new card after the latest user turn, exclude known IDs and URLs,
+  // and never accept a card belonging to an older known assistant turn.
+  const cards=state.cards||[];
+  const lastUser=users.at(-1);
+  const newUser=users.length>submission.userCount || (lastUser?.id && !known.has(lastUser.id));
+  const newCard=cards.at(-1);
+  if (!newCard || !newCard.afterUser || !eligible(newCard) ||
+      (newCard.turnId && (known.has(newCard.turnId)||submission.cardIds?.includes(newCard.turnId))) ||
+      (lastUser && !newUser && !fresh) ||
+      (!newUser && !fresh && cards.length<=(submission.cardCount||0))) return [];
+  if (latest?.busy) return [];
+  return [{...newCard,turnId:newCard.turnId||'new-final-card'}];
 }
 
 const previousSnapshot = ChatGPTController.prototype.snapshotAssistantState;
@@ -135,7 +177,10 @@ ChatGPTController.prototype.snapshotAssistantState = async function snapshotVeri
 
 async function captureCandidates(page, submission) {
   const state = await page.evaluate(readConversationArtwork).catch(()=>null);
-  return state ? verifiedCandidates(state, submission) : [];
+  if (!state) return {candidates:[],detail:'Browser page inspection failed'};
+  const candidates=verifiedCandidates(state,submission);
+  return {candidates,detail:state.busy?'ChatGPT still generating':
+    'Assistant turns '+state.turns.filter(t=>t.role==='assistant').length+', finished cards '+(state.cards||[]).length+', eligible images '+candidates.length};
 }
 
 async function saveCandidate(controller, page, projectId, baseline, candidate) {
@@ -152,7 +197,50 @@ async function saveCandidate(controller, page, projectId, baseline, candidate) {
       return {savePath,metadata,mime:asset.format.mime};
     } catch { fs.rmSync(savePath,{force:true}); }
   }
-  return controller.saveGeneratedAsset(page,candidate.src,dir);
+  const errors=[];
+  // Read the browser's existing resource first; this avoids signed URL
+  // re-fetch errors and works even when the original is no longer downloadable.
+  if (/^https?:/i.test(candidate.src)) {
+    let session;
+    try {
+      session=await page.context().newCDPSession(page);
+      await session.send('Page.enable');
+      const {frameTree}=await session.send('Page.getResourceTree');
+      const find=(tree)=>tree.resources?.some(r=>r.url===candidate.src)?tree.frame.id:
+        (tree.childFrames||[]).map(find).find(Boolean);
+      const frameId=find(frameTree)||frameTree.frame.id;
+      const resource=await session.send('Page.getResourceContent',{frameId,url:candidate.src});
+      if(resource.base64Encoded) return await saveVerifiedBytes(controller,dir,Buffer.from(resource.content,'base64'));
+    } catch(error){errors.push('browser cache: '+error.message);}
+    finally {if(session) await session.detach().catch(()=>{});}
+  }
+  try {return await controller.saveGeneratedAsset(page,candidate.src,dir);}
+  catch(error){errors.push('direct download: '+error.message);}
+  // The already loaded image may be drawable even when the signed URL has
+  // expired. Use native image pixels, not a screenshot or a background fill.
+  try {
+    const data=await page.evaluate(src=>{
+      const img=[...document.images].find(i=>(i.currentSrc||i.src)===src&&i.complete&&i.naturalWidth);
+      if(!img)throw Error('Rendered image is no longer present');
+      const canvas=document.createElement('canvas');
+      canvas.width=img.naturalWidth;canvas.height=img.naturalHeight;
+      canvas.getContext('2d').drawImage(img,0,0);
+      return canvas.toDataURL('image/png').split(',')[1];
+    },candidate.src);
+    return await saveVerifiedBytes(controller,dir,Buffer.from(data,'base64'));
+  } catch(error){errors.push('rendered pixels: '+error.message);}
+  throw Error(errors.map(s=>s.replace(/https?:\\/\\/[^\\s)]+/g,'[image URL]')).join('; ').slice(0,600));
+}
+
+async function saveVerifiedBytes(controller,dir,body) {
+  const metadata=await sharp(body,{failOn:'error'}).metadata();
+  if(!['png','jpeg','webp'].includes(metadata.format)||metadata.width<256||metadata.height<256)
+    throw Error('Unsupported or incomplete artwork');
+  await sharp(body,{failOn:'error'}).stats();
+  const ext=metadata.format==='jpeg'?'.jpg':'.'+metadata.format;
+  const savePath=controller.nextDraftPath(dir,ext);
+  fs.writeFileSync(savePath,body);
+  return {savePath,metadata,mime:'image/'+metadata.format};
 }
 
 ChatGPTController.prototype.captureGeneratedImage = async function captureGeneratedImageGuarded(page, projectId, baseline, step) {
@@ -169,7 +257,8 @@ ChatGPTController.prototype.captureGeneratedImage = async function captureGenera
 
   while (Date.now() < deadline) {
     await this.assertNoHumanGate(page);
-    const candidates = (await captureCandidates(page, submission)).filter(candidate=>!rejected.has(candidate.src));
+    const inspection=await captureCandidates(page,submission);
+    const candidates=inspection.candidates.filter(candidate=>!rejected.has(candidate.src));
     {
       const keys = new Set(candidates.map((candidate) => `${candidate.turnId}|${candidate.src}|${candidate.width}x${candidate.height}`));
       for (const key of stableDom.keys()) if (!keys.has(key)) stableDom.delete(key);
@@ -185,7 +274,8 @@ ChatGPTController.prototype.captureGeneratedImage = async function captureGenera
           step('Downloading verified ChatGPT artwork');
           const saved = await saveCandidate(this, page, projectId, baseline, candidate);
           const savedBytes = fs.readFileSync(saved.savePath);
-          const stillCurrent = (await captureCandidates(page, submission)).some(image=>
+          await sharp(savedBytes,{failOn:'error'}).stats();
+          const stillCurrent = (await captureCandidates(page, submission)).candidates.some(image=>
             image.turnId===candidate.turnId && image.src===candidate.src && image.width===candidate.width && image.height===candidate.height);
           if (!stillCurrent) {
             fs.rmSync(saved.savePath, { force: true });
@@ -228,16 +318,15 @@ ChatGPTController.prototype.captureGeneratedImage = async function captureGenera
     }
 
     if (Date.now() - lastProgress > 3000) {
-      step(candidates.length ? 'Waiting for final artwork to stabilize' : 'Waiting for new assistant artwork');
+      step(candidates.length ? (lastError?'Download retry: '+lastError.message.slice(0,180):'Verified artwork detected; preparing download') : inspection.detail+(warnedReference?' — reference rejected':''));
       lastProgress = Date.now();
     }
     await wait(320);
   }
 
+  const finalInspection=await captureCandidates(page,submission);
   const error = new Error(
-    warnedReference
-      ? 'ChatGPT did not expose a verified new generated image within 6 minutes. ZeroPOD rejected the uploaded reference image instead of using it as the result.'
-      : `ChatGPT did not expose a verified generated image within 6 minutes${lastError ? `: ${lastError.message}` : '.'}`
+    `Image capture timed out. ${finalInspection.detail}. ${warnedReference?'Reference image rejected. ':''}${lastError ? lastError.message : 'No verified artwork bytes received.'}`
   );
   this.projects.update(projectId, {
     status: 'chatgpt-recovery-needed',
