@@ -8,7 +8,8 @@ const {
   normalizedImageDifference,
   readConversationArtwork,
   createCaptureBaseline,
-  verifiedCandidates
+  verifiedCandidates,
+  freshLoadedImages
 } = require('../src/main/chatgptGeneratedImageGuardPatch');
 
 function assert(condition, message) {
@@ -212,6 +213,28 @@ function assert(condition, message) {
           {url:'https://example.test/new-artwork.png',body:generated,requestAt:now-500,metadata:await sharp(generated).metadata(),format:{ext:'.png',mime:'image/png'}}
         ]}},()=>{});
       assert(fs.readFileSync(networkOnly.path).equals(generated),'network-only capture must recover the unique fresh transparent image');
+      // Reproduce #594's reported 4 images / zero Edit controls / 4 network
+      // responses. Real artwork is a plain image, with no role or card labels.
+      main.innerHTML='<div><img src="https://example.test/old.png"></div><div><img src="https://example.test/ref-original.png"></div>';
+      readyImages();
+      const plainBaseline=createCaptureBaseline(readConversationArtwork());
+      main.insertAdjacentHTML('beforeend','<div><img src="https://example.test/ref-resized.png"></div><div><img src="https://example.test/final-artwork.png"></div>');
+      readyImages();
+      const plain=readConversationArtwork();
+      assert(plain.turns.length===0&&plain.editCount===0&&plain.imageCount===4,'live diagnostic fixture');
+      assert(freshLoadedImages(plain,plainBaseline).map(i=>i.src).join(',')==='https://example.test/final-artwork.png,https://example.test/ref-resized.png','only fresh loaded images eligible');
+      const now2=Date.now();
+      controller.nextDraftPath=()=>path.join(root,'no-edit.png');
+      controller.saveGeneratedAsset=async()=>{throw Error('network bytes should be used');};
+      const finalAsset=(url,body,metadata)=>({url,body,metadata,requestAt:now2-10000,at:now2-5000,format:{ext:'.png',mime:'image/png'}});
+      const plainCapture=await ChatGPTController.prototype.captureGeneratedImage.call(controller,page,'test',{
+        artworkSubmission:plainBaseline,networkObserver:{generationStartedAt:now2-20000,assets:[
+          finalAsset('https://example.test/old.png',generated,await sharp(generated).metadata()),
+          finalAsset('https://example.test/ref-original.png',reference,await sharp(reference).metadata()),
+          finalAsset('https://example.test/ref-resized.png',transcodedReference,await sharp(transcodedReference).metadata()),
+          finalAsset('https://example.test/final-artwork.png',generated,await sharp(generated).metadata())
+        ]}},()=>{});
+      assert(fs.readFileSync(plainCapture.path).equals(generated),'four-response fixture must save finished artwork without Edit or assistant markup');
       main.innerHTML=priorMarkup;readyImages();
       // Verify the exact-source network fallback, even when direct fetch is unavailable.
       controller.nextDraftPath=()=>path.join(root,'network.png');

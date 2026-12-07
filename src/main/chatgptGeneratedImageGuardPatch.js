@@ -8,6 +8,8 @@ const { automationError } = require('./automationUtils');
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const CAPTURE_TIMEOUT_MS = 330000;
 const DOM_STABLE_MS = 1600;
+const UNLABELLED_STABLE_MS = 7000;
+const NETWORK_QUIET_MS = 3000;
 const REFERENCE_VISUAL_DIFF_MAX = 7.5;
 
 function sha256(buffer) {
@@ -151,6 +153,7 @@ function readConversationArtwork() {
     /^(edit|edit image|download image|save image)$/i.test(String(other.getAttribute('aria-label')||other.getAttribute('title')||'').trim())));
   const lastUser=[...roots].filter(([,role])=>role==='user').at(-1)?.[0];
   const raw=[];
+  const loaded=[];
   const sources=new Set([...document.images].map(img=>img.currentSrc||img.src||'').filter(Boolean));
   for (const el of elements) {
     let src='',width=0,height=0,ready=true,kind='';
@@ -167,8 +170,22 @@ function readConversationArtwork() {
       src=match?.[1]||'';kind='background';
     }else continue;
     if(src)sources.add(src);
-    if(!ready||!visible(el)||ownerRole(el)==='user')continue;
     const rect=el.getBoundingClientRect();
+    // Record the loaded image source even when a browser is offscreen or its
+    // image wrapper has no recognized assistant or Edit markup.
+    if(tag==='img'&&src&&ready&&width>=256&&height>=256){
+      let anchor=el;
+      while(anchor.getRootNode()?.host)anchor=anchor.getRootNode().host;
+      const role=ownerRole(el);
+      const style=getComputedStyle(el);
+      loaded.push({src,width,height,ready:true,owner:role,order:loaded.length,
+        afterUser:!lastUser||Boolean(lastUser.compareDocumentPosition(anchor)&4),
+        visible:visible(el),displayWidth:rect.width,displayHeight:rect.height,
+        hidden:style.display==='none'||style.visibility==='hidden',
+        aliases:[el.src,el.currentSrc,...String(el.srcset||'').split(',').map(s=>s.trim().split(/\s+/)[0])].filter(Boolean),
+        kind:'img',turnId:'loaded-artwork'});
+    }
+    if(!ready||!visible(el)||ownerRole(el)==='user')continue;
     if(rect.width<140||rect.height<140)continue;
     width=width||Math.round(rect.width);height=height||Math.round(rect.height);
     const distance=editControls.reduce((best,control)=>{
@@ -192,7 +209,7 @@ function readConversationArtwork() {
     raw.push({src,width,height,ready,kind,finalControl,distance,afterUser,
       owner:ownerRole(el),order:raw.length,turnId:'rendered-artwork'});
   }
-  return {turns,cards,busy,raw,editCount:editControls.length,
+  return {turns,cards,busy,raw,loaded,editCount:editControls.length,
     imageCount:elements.filter(el=>el.tagName?.toLowerCase()==='img').length,
     pageKind:location.pathname.startsWith('/c/')?'conversation':location.pathname==='/'?'home':'other',
     sources:[...sources]};
@@ -262,6 +279,7 @@ async function inspectPage(page) {
     if(!child)continue;
     state.sources.push(...child.sources);
     state.raw.push(...child.raw.map(img=>({...img,frameIndex:index,order:state.raw.length+img.order})));
+    state.loaded.push(...child.loaded.map(img=>({...img,frameIndex:index,order:state.loaded.length+img.order})));
     state.editCount+=child.editCount;state.imageCount+=child.imageCount;
     state.busy=state.busy||child.busy;
   }
@@ -286,14 +304,67 @@ ChatGPTController.prototype.sendPrompt=async function sendWithArtworkBaseline(pa
   return result;
 };
 
+// Treat identical file IDs as the same asset even if a signed URL was renewed.
+function sourceKey(src) {
+  const value=String(src||'');
+  if(!/^https?:/i.test(value))return value;
+  try{
+    const url=new URL(value);
+    const id=(url.pathname+' '+(url.searchParams.get('id')||'')).match(/\b(?:file|asset)[_-][a-zA-Z0-9_-]{12,}/);
+    return id?'asset:'+id[0].replace(/^file[-_]/,'file-'):value;
+  }catch{return value;}
+}
+
+function freshLoadedImages(state, submission) {
+  if(!submission||state.busy||state.turns.filter(t=>t.role==='assistant').at(-1)?.busy)return [];
+  const excluded=new Set((submission.sources||[]).map(sourceKey));
+  for(const turn of state.turns.filter(t=>t.role==='user'))for(const img of turn.images)excluded.add(sourceKey(img.src));
+  const images=state.loaded||[];
+  const eligible=img=>img.ready&&img.afterUser&&img.owner!=='user'&&!img.hidden&&
+    img.width>=384&&img.height>=384&&!excluded.has(sourceKey(img.src))&&
+    !(img.aliases||[]).some(src=>excluded.has(sourceKey(src)));
+  return images.filter(eligible).sort((a,b)=>
+    Number(b.visible)-Number(a.visible)||b.order-a.order||b.width*b.height-a.width*a.height);
+}
+
 async function captureCandidates(page, submission, baseline, referencePath) {
   const state = await inspectPage(page).catch(()=>null);
   if (!state) return {candidates:[],detail:'Browser page inspection failed'};
   let candidates=verifiedCandidates(state,submission);
   const assets=baseline?.networkObserver?.assets||[];
-  // If the current UI renders no readable image source, a NEW finished
-  // image control and one unambiguous transparent post-Send network image
-  // can authorize recovery. The reference and old sources are excluded.
+  // The live diagnostic reported 4 images, 4 network responses and 0 Edit
+  // controls. Do not require a UI control or role marker to save a new image.
+  // Bind network bytes to a newly loaded source and reject the reference
+  // before selecting the candidate. Direct-source recovery also handles blob
+  // URLs and URLs which were never observed by Playwright's network listener.
+  const fresh=freshLoadedImages(state,submission);
+  const started=baseline?.networkObserver?.generationStartedAt||0;
+  const quiet=!assets.some(a=>a.at&&Date.now()-a.at<NETWORK_QUIET_MS);
+  if(!candidates.length&&!state.busy&&quiet&&fresh.length){
+    const matching=[];
+    for(const image of fresh){
+      const keys=new Set([image.src,...(image.aliases||[])].map(sourceKey));
+      const asset=assets.filter(a=>keys.has(sourceKey(a.url))&&a.requestAt>=started&&started&&
+        a.metadata?.width>=384&&a.metadata?.height>=384).sort((a,b)=>
+          b.metadata.width*b.metadata.height-a.metadata.width*a.metadata.height||b.at-a.at)[0];
+      if(asset){
+        try{
+          const check=await visuallyMatchesReference(asset.body,referencePath);
+          if(check.match||!Number.isFinite(check.difference))continue;
+          matching.push({...image,networkUrl:asset.url,unlabelled:true});
+        }catch{}
+      }else if(image.visible&&image.displayWidth>=140&&image.displayHeight>=140){
+        matching.push({...image,unlabelled:true});
+      }
+    }
+    // Prefer the last displayed image; other eligible sources remain retry
+    // candidates if the first fails the byte/reference checks.
+    candidates=matching;
+  }
+
+  // Existing narrow fallback when a new finished control exists but no
+  // image source is readable. Never accept unrelated network traffic merely
+  // because it is recent.
   if(!candidates.length&&!state.busy&&state.editCount>(submission?.editCount||0)){
     const excluded=new Set([...(submission?.sources||[]),...state.turns.filter(t=>t.role==='user').flatMap(t=>t.images.map(i=>i.src))]);
     const matches=[];
@@ -313,8 +384,9 @@ async function captureCandidates(page, submission, baseline, referencePath) {
     if(matches.length===1)candidates=matches;
   }
   return {candidates,detail:state.busy?'ChatGPT still generating':
-    'Page '+state.pageKind+' · images '+state.imageCount+' · Edit controls '+state.editCount+
-    ' · network '+assets.length+' · eligible '+candidates.length};
+    'Page '+state.pageKind+' · images '+state.imageCount+' · new large images '+fresh.length+
+    ' · network '+assets.length+' · eligible '+candidates.length+
+    (fresh.length?' · '+fresh.map(i=>i.width+'×'+i.height).slice(0,4).join(', '):'')};
 }
 
 async function saveCandidate(controller, page, projectId, baseline, candidate) {
@@ -332,8 +404,9 @@ async function saveCandidate(controller, page, projectId, baseline, candidate) {
     return saveVerifiedBytes(controller,dir,Buffer.from(data,'base64'));
   }
   // Only network bytes matching the verified assistant image URL may be used.
-  const asset = baseline.networkObserver?.assets?.find(a=>a.url===candidate.src &&
-    (a.metadata?.width===candidate.width && a.metadata?.height===candidate.height || candidate.kind==='background'||candidate.kind==='svg-image'));
+  const asset = baseline.networkObserver?.assets?.find(a=>
+    (a.url===candidate.src||a.url===candidate.networkUrl) &&
+    (candidate.networkUrl||a.metadata?.width===candidate.width && a.metadata?.height===candidate.height || candidate.kind==='background'||candidate.kind==='svg-image'));
   if (asset?.format?.ext && asset?.format?.mime) {
     const savePath = controller.nextDraftPath(dir,asset.format.ext);
     try {
@@ -448,7 +521,7 @@ ChatGPTController.prototype.captureGeneratedImage = async function captureGenera
         const seen = stableDom.get(key) || { firstSeen: now, count: 0 };
         seen.count += 1;
         stableDom.set(key, seen);
-        if (seen.count < 2 || now - seen.firstSeen < DOM_STABLE_MS) continue;
+        if (seen.count < 2 || now - seen.firstSeen < (candidate.unlabelled?UNLABELLED_STABLE_MS:DOM_STABLE_MS)) continue;
 
         let saved;
         try {
@@ -456,8 +529,12 @@ ChatGPTController.prototype.captureGeneratedImage = async function captureGenera
           saved = await saveCandidate(this, page, projectId, baseline, candidate);
           const savedBytes = fs.readFileSync(saved.savePath);
           await sharp(savedBytes,{failOn:'error'}).stats();
-          const stillCurrent = (await captureCandidates(page, submission,baseline,referencePath)).candidates.some(image=>
-            image.turnId===candidate.turnId && image.src===candidate.src && image.width===candidate.width && image.height===candidate.height);
+          const currentState=await inspectPage(page).catch(()=>null);
+          const stillCurrent = candidate.unlabelled ?
+            !!currentState&&freshLoadedImages(currentState,submission).some(image=>
+              image.src===candidate.src&&image.width===candidate.width&&image.height===candidate.height) :
+            (await captureCandidates(page, submission,baseline,referencePath)).candidates.some(image=>
+              image.turnId===candidate.turnId && image.src===candidate.src && image.width===candidate.width && image.height===candidate.height);
           if (!stillCurrent) {
             fs.rmSync(saved.savePath, { force: true });
             stableDom.delete(key);
@@ -529,5 +606,7 @@ module.exports = {
   REFERENCE_VISUAL_DIFF_MAX,
   readConversationArtwork,
   createCaptureBaseline,
-  verifiedCandidates
+  verifiedCandidates,
+  freshLoadedImages,
+  sourceKey
 };
