@@ -6,7 +6,9 @@ const { ChatGPTController } = require('../src/main/chatgptController');
 const {
   visuallyMatchesReference,
   normalizedImageDifference,
-  collectAssistantImages
+  readConversationArtwork,
+  createCaptureBaseline,
+  verifiedCandidates
 } = require('../src/main/chatgptGeneratedImageGuardPatch');
 
 function assert(condition, message) {
@@ -88,51 +90,47 @@ function assert(condition, message) {
       guardIndex < bootstrap.indexOf("require('./chatgptPolicyRejectionPatch')"),
       'guard must be loaded after live capture and before policy wrapper');
 
-    // Simulate the live page: a user reference, a previous assistant image,
-    // an unfinished image, and a newly generated assistant image.
-    const assistant = {};
-    const user = {};
-    function image(src, owner, complete = true) {
-      return {
-        currentSrc: src, naturalWidth: 800, naturalHeight: 1000, complete,
-        alt: 'image', closest: () => owner,
-        getBoundingClientRect: () => ({ width: 300, height: 400 })
-      };
+    // Exercise actual browser selectors with the newer data-turn markup:
+    // the rendered artwork is a sibling of the inner assistant role node.
+    const { JSDOM } = require('jsdom');
+    const dom = new JSDOM('<main><article data-turn="assistant" data-testid="conversation-turn-1"><img src="https://example.test/old.png"></article></main>');
+    const win = dom.window;
+    const main = win.document.querySelector('main');
+    function readyImages() {
+      for (const img of win.document.images) {
+        Object.defineProperties(img, {
+          complete: {configurable:true,value:!img.src.includes('partial')},
+          naturalWidth: {configurable:true,value:800},
+          naturalHeight: {configurable:true,value:1000}
+        });
+      }
+      for (const el of win.document.querySelectorAll('*')) {
+        el.getBoundingClientRect = () => ({width:300,height:400});
+      }
     }
-    assistant.querySelectorAll = () => [
-      image('https://example.test/reference.png', user),
-      image('https://example.test/old.png', assistant),
-      image('https://example.test/partial.png', assistant, false),
-      image('https://example.test/generated.png', assistant)
-    ];
-    const previousStyle = global.getComputedStyle;
-    global.getComputedStyle = () => ({ display: 'block', visibility: 'visible', opacity: '1' });
+    const previousDocument = global.document, previousStyle = global.getComputedStyle;
+    global.document = win.document;
+    global.getComputedStyle = win.getComputedStyle.bind(win);
     try {
-      const candidates = collectAssistantImages(assistant, ['https://example.test/old.png']);
+      readyImages();
+      const submission = createCaptureBaseline(readConversationArtwork());
+      main.insertAdjacentHTML('beforeend', '<article data-turn="user" data-testid="conversation-turn-2"><img src="https://example.test/reference.png"></article><article data-turn="assistant" data-testid="conversation-turn-3"><div data-message-author-role="assistant" data-message-id="new-turn">Worked for 1m 19s</div><img src="https://example.test/generated.png"><img src="https://example.test/partial.png"><button>Edit</button></article>');
+      readyImages();
+      const candidates = verifiedCandidates(readConversationArtwork(), submission);
       assert(candidates.length === 1 && candidates[0].src.endsWith('/generated.png'),
-        'only a loaded image owned by the new assistant message is eligible');
-
-      // Even if the network observer contains the input image, the active
-      // capture must wait for and save the assistant-owned image instead.
-      const updates = [];
-      const fetched = [];
+        'only loaded artwork in the new assistant article is eligible');
+      const stop = win.document.createElement('button');
+      stop.setAttribute('data-testid','stop-button');
+      main.append(stop);
+      readyImages();
+      assert(!verifiedCandidates(readConversationArtwork(),submission).length,'no capture during generation');
+      stop.remove();
+      const updates = [], fetched = [];
       const savedPath = path.join(root, 'captured.png');
-      const newTurn = {
-        evaluate: async (fn, arg) => {
-          if (fn === collectAssistantImages) return fn(assistant, arg);
-          if (arg === undefined && fn.toString().includes('data-message-id')) return 'new-turn';
-          return false;
-        }
-      };
-      const page = {
-        evaluate: async () => ['https://example.test/reference.png'],
-        locator: (selector) => selector === '[data-message-author-role="assistant"]'
-          ? { count: async () => 2, nth: () => newTurn }
-          : { count: async () => 0 }
-      };
+      const page = { evaluate: async fn => fn() };
       const controller = {
         projects: {
-          read: () => ({ referencePath }),
+          read: () => ({referencePath}),
           getProjectDir: () => root,
           update: (_id, patch) => updates.push(patch)
         },
@@ -140,24 +138,37 @@ function assert(condition, message) {
         saveGeneratedAsset: async (_page, src) => {
           fetched.push(src);
           fs.writeFileSync(savedPath, generated);
-          return { savePath: savedPath, mime: 'image/png', metadata: await sharp(generated).metadata() };
+          return {savePath:savedPath,mime:'image/png',metadata:await sharp(generated).metadata()};
         }
       };
       const captured = await ChatGPTController.prototype.captureGeneratedImage.call(
-        controller, page, 'test', {
-          count: 1, ids: new Set(['old-turn']),
-          imageSources: new Set(['https://example.test/old.png']),
-          networkObserver: { assets: [{ url: 'https://example.test/reference.png', body: reference }] }
-        }, () => {}
+        controller,page,'test',{
+          artworkSubmission:submission,
+          networkObserver:{assets:[{url:'https://example.test/reference.png',body:reference}]}
+        },()=>{}
       );
-      assert(captured.path === savedPath && fetched.length === 1 && fetched[0].endsWith('/generated.png'),
-        'network reference must never be selected instead of assistant artwork');
-      assert(updates.some((patch) => patch.status === 'awaiting-review' && patch.generatedImagePath === savedPath),
+      assert(captured.path===savedPath && fetched.length===1 && fetched[0].endsWith('/generated.png'),
+        'uploaded reference traffic must not win');
+      assert(updates.some(p=>p.status==='awaiting-review'&&p.generatedImagePath===savedPath),
         'verified artwork should reach review');
-      assert(fs.readFileSync(savedPath).equals(generated), 'saved bytes must be the generated image');
+      assert(fs.readFileSync(savedPath).equals(generated),'saved bytes must be generated artwork');
+      // Verify the exact-source network fallback, even when direct fetch is unavailable.
+      controller.nextDraftPath=()=>path.join(root,'network.png');
+      controller.saveGeneratedAsset=async()=>{throw Error('signed URL expired');};
+      const network = await ChatGPTController.prototype.captureGeneratedImage.call(
+        controller,page,'test',{
+          artworkSubmission:submission,
+          networkObserver:{assets:[
+            {url:'https://example.test/reference.png',body:reference,metadata:{width:800,height:1000},format:{ext:'.png',mime:'image/png'}},
+            {url:'https://example.test/generated.png',body:generated,metadata:{width:800,height:1000},format:{ext:'.png',mime:'image/png'}}
+          ]}
+        },()=>{}
+      );
+      assert(fs.readFileSync(network.path).equals(generated),'network fallback must match the assistant image URL');
     } finally {
-      if (previousStyle === undefined) delete global.getComputedStyle;
-      else global.getComputedStyle = previousStyle;
+      if(previousDocument===undefined)delete global.document;else global.document=previousDocument;
+      if(previousStyle===undefined)delete global.getComputedStyle;else global.getComputedStyle=previousStyle;
+      win.close();
     }
 
     console.log('ChatGPT generated-image guard smoke check passed.');
