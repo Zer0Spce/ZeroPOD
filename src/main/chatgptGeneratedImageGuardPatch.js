@@ -1,5 +1,6 @@
 const fs = require('fs');
 const crypto = require('crypto');
+const path = require('path');
 const sharp = require('sharp');
 const { ChatGPTController } = require('./chatgptController');
 const { automationError } = require('./automationUtils');
@@ -216,6 +217,35 @@ async function saveCandidate(controller, page, projectId, baseline, candidate) {
   }
   try {return await controller.saveGeneratedAsset(page,candidate.src,dir);}
   catch(error){errors.push('direct download: '+error.message);}
+  // Use a native browser download only when a Download control is attached
+  // to the exact verified image card. Never click the global Share toolbar.
+  try {
+    const index=await page.evaluate(src=>{
+      const img=[...document.images].find(i=>(i.currentSrc||i.src)===src&&i.complete);
+      if(!img)return -1;
+      const all=[...document.querySelectorAll('button,a[download]')];
+      for(let node=img.parentElement,depth=0;node&&depth<7;node=node.parentElement,depth++){
+        if(node.matches('main,body,html')||node.querySelectorAll('img').length!==1||
+           node.querySelector('[data-message-author-role="user"],[data-turn="user"]'))break;
+        const button=[...node.querySelectorAll('button,a[download]')].find(b=>
+          b.getClientRects().length&&(b.hasAttribute('download')||
+          /^(download|download image|save image)$/i.test(String(b.getAttribute('aria-label')||b.getAttribute('title')||b.innerText||'').trim())));
+        if(button)return all.indexOf(button);
+      }
+      return -1;
+    },candidate.src);
+    if(index>=0){
+      const control=page.locator('button,a[download]').nth(index);
+      const pending=page.waitForEvent('download',{timeout:10000}).catch(()=>null);
+      await control.click({timeout:3000}).catch(()=>{});
+      const download=await pending;
+      if(download){
+        const temp=path.join(dir,'capture-native-'+crypto.randomUUID()+'.tmp');
+        try{await download.saveAs(temp);return await saveVerifiedBytes(controller,dir,fs.readFileSync(temp));}
+        finally{fs.rmSync(temp,{force:true});}
+      }
+    }
+  }catch(error){errors.push('native download: '+error.message);}
   // The already loaded image may be drawable even when the signed URL has
   // expired. Use native image pixels, not a screenshot or a background fill.
   try {
@@ -270,9 +300,10 @@ ChatGPTController.prototype.captureGeneratedImage = async function captureGenera
         stableDom.set(key, seen);
         if (seen.count < 2 || now - seen.firstSeen < DOM_STABLE_MS) continue;
 
+        let saved;
         try {
           step('Downloading verified ChatGPT artwork');
-          const saved = await saveCandidate(this, page, projectId, baseline, candidate);
+          saved = await saveCandidate(this, page, projectId, baseline, candidate);
           const savedBytes = fs.readFileSync(saved.savePath);
           await sharp(savedBytes,{failOn:'error'}).stats();
           const stillCurrent = (await captureCandidates(page, submission)).candidates.some(image=>
@@ -308,6 +339,7 @@ ChatGPTController.prototype.captureGeneratedImage = async function captureGenera
           step('Ready for review');
           return { ok: true, path: saved.savePath, method: 'guarded-assistant-image' };
         } catch (error) {
+          if(saved?.savePath)fs.rmSync(saved.savePath,{force:true});
           lastError = error;
           if (error.code === 'REFERENCE_IMAGE_FALSE_POSITIVE') {
             rejected.add(candidate.src);
