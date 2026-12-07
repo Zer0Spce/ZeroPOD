@@ -186,7 +186,9 @@ function readConversationArtwork() {
     }
     if(!src||!(/^(https?:|blob:|data:image\/)/i.test(src)))continue;
     sources.add(src);
-    const afterUser=!lastUser||Boolean(lastUser.compareDocumentPosition(el)&4);
+    let documentAnchor=el;
+    while(documentAnchor.getRootNode()?.host)documentAnchor=documentAnchor.getRootNode().host;
+    const afterUser=!lastUser||Boolean(lastUser.compareDocumentPosition(documentAnchor)&4);
     raw.push({src,width,height,ready,kind,finalControl,distance,afterUser,
       owner:ownerRole(el),order:raw.length,turnId:'rendered-artwork'});
   }
@@ -240,7 +242,7 @@ function verifiedCandidates(state, submission) {
   // No role/card markup is required here. The newest loaded media must be
   // absent from the before-send baseline, follow the user message when it
   // exists, and have its own nearby finished-image control.
-  if(latest?.busy)return [];
+  if(latest?.busy||(!(state.editCount>(submission.editCount||0))&&!fresh&&!newUser))return [];
   const raw=(state.raw||[]).filter(img=>img.ready&&img.src&&!excluded.has(img.src)&&
     img.width>=256&&img.height>=256&&img.afterUser&&img.owner!=='user'&&img.finalControl);
   if(!raw.length)return [];
@@ -360,6 +362,10 @@ async function saveCandidate(controller, page, projectId, baseline, candidate) {
   }
   try {return await controller.saveGeneratedAsset(page,candidate.src,dir);}
   catch(error){errors.push('direct download: '+error.message);}
+  if(typeof controller.fetchImageBytes==='function'){
+    try{const {body}=await controller.fetchImageBytes(page,candidate.src);return await saveVerifiedBytes(controller,dir,body);}
+    catch(error){errors.push('original image bytes: '+error.message);}
+  }
   // Use a native browser download only when a Download control is attached
   // to the exact verified image card. Never click the global Share toolbar.
   try {

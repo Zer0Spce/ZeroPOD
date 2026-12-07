@@ -187,7 +187,7 @@ function assert(condition, message) {
       const rawBaseline=createCaptureBaseline(readConversationArtwork());
       main.insertAdjacentHTML('beforeend','<section><img src="https://example.test/raw.png"><img src="https://example.test/partial.png"><span role="button">Edit</span></section>');
       readyImages();
-      for(const el of win.document.querySelectorAll('*'))el.getBoundingClientRect=()=>({left:0,right:300,top:0,bottom:400,width:300,height:400});
+      for(const el of win.document.querySelectorAll('*'))el.getBoundingClientRect=()=>el.matches('[role="button"]')?({left:10,right:60,top:370,bottom:400,width:50,height:30}):({left:0,right:300,top:0,bottom:400,width:300,height:400});
       const rawState=readConversationArtwork();
       assert(rawState.turns.length===0&&rawState.cards.length===0,'fixture must have zero assistant turns and legacy cards');
       assert(verifiedCandidates(rawState,rawBaseline)[0]?.src.endsWith('/raw.png'),'finished artwork is discoverable without assistant/card selectors');
@@ -198,6 +198,20 @@ function assert(condition, message) {
       };
       const rawCapture=await ChatGPTController.prototype.captureGeneratedImage.call(controller,page,'test',{artworkSubmission:rawBaseline},()=>{});
       assert(fs.readFileSync(rawCapture.path).equals(generated),'raw image capture must save exact artwork');
+      // No raw image or turn markup, but the finished-image UI is present.
+      // Recover ONLY one genuinely transparent, post-submit network image.
+      main.innerHTML='<div><span role="button">Edit</span></div>';
+      readyImages();
+      controller.nextDraftPath=()=>path.join(root,'network-only.png');
+      controller.saveGeneratedAsset=async()=>{throw Error('no image URL in the DOM');};
+      const now=Date.now();
+      const networkOnly=await ChatGPTController.prototype.captureGeneratedImage.call(controller,page,'test',{
+        artworkSubmission:rawBaseline,networkObserver:{generationStartedAt:now-2000,assets:[
+          {url:'https://example.test/reference-new.png',body:reference,requestAt:now-1000,metadata:await sharp(reference).metadata(),format:{ext:'.png',mime:'image/png'}},
+          {url:'https://example.test/old-late.png',body:generated,requestAt:now-3000,metadata:await sharp(generated).metadata(),format:{ext:'.png',mime:'image/png'}},
+          {url:'https://example.test/new-artwork.png',body:generated,requestAt:now-500,metadata:await sharp(generated).metadata(),format:{ext:'.png',mime:'image/png'}}
+        ]}},()=>{});
+      assert(fs.readFileSync(networkOnly.path).equals(generated),'network-only capture must recover the unique fresh transparent image');
       main.innerHTML=priorMarkup;readyImages();
       // Verify the exact-source network fallback, even when direct fetch is unavailable.
       controller.nextDraftPath=()=>path.join(root,'network.png');
