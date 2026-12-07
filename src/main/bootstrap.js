@@ -82,6 +82,7 @@ require('./chatgptUploadReadyPatch');
 require('./chatgptNetworkCapturePatch');
 require('./chatgptLiveReliabilityPatch');
 require('./chatgptReferenceImageFilterPatch');
+require('./chatgptGeneratedImageGuardPatch');
 require('./chatThreadPreferencePatch');
 require('./generationPromptPatch');
 require('./metadataVisibleJsonPatch');
