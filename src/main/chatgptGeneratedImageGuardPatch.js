@@ -259,7 +259,7 @@ async function saveCandidate(controller, page, projectId, baseline, candidate) {
     },candidate.src);
     return await saveVerifiedBytes(controller,dir,Buffer.from(data,'base64'));
   } catch(error){errors.push('rendered pixels: '+error.message);}
-  throw Error(errors.map(s=>s.replace(/https?:\\/\\/[^\\s)]+/g,'[image URL]')).join('; ').slice(0,600));
+  throw Error(errors.map(s=>s.replace(/https?:\x2f\x2f[^\s)]+/g,'[image URL]')).join('; ').slice(0,600));
 }
 
 async function saveVerifiedBytes(controller,dir,body) {
