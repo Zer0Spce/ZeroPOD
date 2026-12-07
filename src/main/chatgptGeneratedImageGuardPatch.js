@@ -1,5 +1,4 @@
 const fs = require('fs');
-const path = require('path');
 const crypto = require('crypto');
 const sharp = require('sharp');
 const { ChatGPTController } = require('./chatgptController');
@@ -8,8 +7,6 @@ const { automationError } = require('./automationUtils');
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const CAPTURE_TIMEOUT_MS = 360000;
 const DOM_STABLE_MS = 1200;
-const NETWORK_STABLE_MS = 900;
-const NETWORK_EARLY_ALLOWANCE_MS = 2000;
 const REFERENCE_VISUAL_DIFF_MAX = 7.5;
 
 function sha256(buffer) {
@@ -77,7 +74,10 @@ async function latestNewAssistantTurn(page, baseline) {
   const messages = page.locator('[data-message-author-role="assistant"]');
   const count = await messages.count();
   if (count <= Number(baseline?.count || 0)) return null;
-  return messages.nth(count - 1);
+  const newest = messages.nth(count - 1);
+  const id = await newest.evaluate((node) => node.getAttribute('data-message-id') || node.closest('[data-message-id]')?.getAttribute('data-message-id') || null).catch(() => null);
+  if (id && baseline?.ids?.has(id)) return null;
+  return newest;
 }
 
 async function assistantTurnBusy(page, assistantMessage) {
@@ -110,25 +110,24 @@ async function assistantTurnBusy(page, assistantMessage) {
   }).catch(() => true);
 }
 
-async function assistantImageCandidates(assistantMessage, excludedSources) {
-  if (!assistantMessage) return [];
-  return assistantMessage.evaluate((message, excluded) => {
+// This function runs inside the browser; keep it self-contained for Playwright.
+function collectAssistantImages(message, excluded) {
     const excludedSet = new Set(excluded || []);
-    const turn = message.closest('[data-testid^="conversation-turn-"]') || message.closest('article') || message;
     const visible = (element) => {
       const rect = element.getBoundingClientRect();
       const style = getComputedStyle(element);
-      return rect.width >= 220 && rect.height >= 220 && style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity || 1) !== 0;
+      return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity || 1) !== 0;
     };
 
     const out = [];
-    for (const img of turn.querySelectorAll('img')) {
-      if (!visible(img)) continue;
+    for (const img of message.querySelectorAll('img')) {
+      if (img.closest('[data-message-author-role]') !== message) continue;
+      if (!visible(img) || !img.complete) continue;
       const src = img.currentSrc || img.src || '';
       if (!src || excludedSet.has(src)) continue;
       const rect = img.getBoundingClientRect();
-      const width = img.naturalWidth || rect.width || 0;
-      const height = img.naturalHeight || rect.height || 0;
+      const width = img.naturalWidth || 0;
+      const height = img.naturalHeight || 0;
       if (width < 256 || height < 256) continue;
       const alt = img.alt || '';
       let score = Math.min((width * height) / 1000, 8000);
@@ -138,59 +137,16 @@ async function assistantImageCandidates(assistantMessage, excludedSources) {
       out.push({ src, width, height, score });
     }
     return out.sort((a, b) => b.score - a.score).slice(0, 8);
-  }, [...excludedSources]).catch(() => []);
 }
 
-function formatForNetworkAsset(asset) {
-  const format = asset?.format || {};
-  if (format.ext && format.mime) return format;
-  const sharpFormat = String(asset?.metadata?.format || '').toLowerCase();
-  if (sharpFormat === 'jpeg' || sharpFormat === 'jpg') return { ext: '.jpg', mime: 'image/jpeg' };
-  if (sharpFormat === 'webp') return { ext: '.webp', mime: 'image/webp' };
-  return { ext: '.png', mime: 'image/png' };
-}
-
-async function saveNetworkCandidate(controller, projectId, asset, referencePath) {
-  const referenceCheck = await visuallyMatchesReference(asset.body, referencePath);
-  if (referenceCheck.match) {
-    const error = new Error(`Captured network image matches the uploaded reference (${referenceCheck.exact ? 'exact match' : `visual difference ${referenceCheck.difference.toFixed(2)}`}).`);
-    error.code = 'REFERENCE_IMAGE_FALSE_POSITIVE';
-    throw error;
-  }
-
-  const format = formatForNetworkAsset(asset);
-  const projectDir = controller.projects.getProjectDir(projectId);
-  const savePath = controller.nextDraftPath(projectDir, format.ext);
-  fs.writeFileSync(savePath, asset.body);
-  try {
-    const metadata = await sharp(savePath, { failOn: 'error' }).metadata();
-    if (!metadata.width || !metadata.height || metadata.width < 384 || metadata.height < 384) {
-      throw new Error('Captured generated image dimensions were too small.');
-    }
-    controller.projects.update(projectId, {
-      status: 'awaiting-review',
-      generatedImagePath: savePath,
-      generatedImage: {
-        mime: format.mime,
-        width: metadata.width,
-        height: metadata.height,
-        hasAlpha: Boolean(metadata.hasAlpha),
-        source: 'guarded-network-response'
-      },
-      automationStep: 'Ready for review',
-      chatgptError: null
-    });
-    return { ok: true, path: savePath, method: 'guarded-network-response' };
-  } catch (error) {
-    fs.rmSync(savePath, { force: true });
-    throw error;
-  }
+async function assistantImageCandidates(assistantMessage, excludedSources) {
+  if (!assistantMessage) return [];
+  return assistantMessage.evaluate(collectAssistantImages, [...excludedSources]).catch(() => []);
 }
 
 ChatGPTController.prototype.captureGeneratedImage = async function captureGeneratedImageGuarded(page, projectId, baseline, step) {
   const project = this.projects.read(projectId);
   const referencePath = project.referencePath;
-  const observer = baseline?.networkObserver;
   const excludedSources = new Set([
     ...[...(baseline?.imageSources || [])],
     ...[...(baseline?.allImageSources || [])]
@@ -202,8 +158,6 @@ ChatGPTController.prototype.captureGeneratedImage = async function captureGenera
   for (const source of await nonAssistantImageSources(page)) excludedSources.add(source);
 
   step('Waiting for a new ChatGPT assistant response');
-  await this.waitForNewAssistantResponse(page, baseline, step);
-  const assistantSeenAt = Date.now();
   const deadline = Date.now() + CAPTURE_TIMEOUT_MS;
   const stableDom = new Map();
   let lastError = null;
@@ -215,56 +169,27 @@ ChatGPTController.prototype.captureGeneratedImage = async function captureGenera
     const assistantMessage = await latestNewAssistantTurn(page, baseline);
     const busy = await assistantTurnBusy(page, assistantMessage);
 
-    // Network capture stays fast, but it is no longer allowed to win merely because
-    // an uploaded reference thumbnail finished loading after Send. The candidate must
-    // belong to the new-response time window, survive a short settle period, and not
-    // match the actual reference image bytes/appearance.
-    if (!busy && observer?.assets?.length) {
-      while (observer.assets.length) {
-        const asset = observer.assets[0];
-        if (!asset) break;
-        if (asset.at < assistantSeenAt - NETWORK_EARLY_ALLOWANCE_MS) {
-          observer.assets.shift();
-          continue;
-        }
-        if (excludedSources.has(asset.url)) {
-          observer.assets.shift();
-          continue;
-        }
-        if (Date.now() - asset.at < NETWORK_STABLE_MS) break;
-
-        try {
-          const saved = await saveNetworkCandidate(this, projectId, asset, referencePath);
-          step('Generated image verified');
-          step('Ready for review');
-          return saved;
-        } catch (error) {
-          lastError = error;
-          observer.assets.shift();
-          if (error.code === 'REFERENCE_IMAGE_FALSE_POSITIVE') {
-            warnedReference = true;
-            step('Reference image ignored; waiting for generated artwork');
-          }
-        }
-      }
-    }
-
-    // DOM fallback is intentionally restricted to the NEW ASSISTANT turn. User
-    // attachments/reference previews can never be accepted from this path.
+    // Network traffic includes user uploads, old responses, and previews. Never
+    // promote an arbitrary response to artwork; fetch only an image owned by
+    // the new assistant message after generation is no longer busy.
+    if (busy) stableDom.clear();
     if (!busy && assistantMessage) {
       const candidates = await assistantImageCandidates(assistantMessage, excludedSources);
+      const keys = new Set(candidates.map((candidate) => `${candidate.src}|${candidate.width}x${candidate.height}`));
+      for (const key of stableDom.keys()) if (!keys.has(key)) stableDom.delete(key);
       for (const candidate of candidates) {
         const now = Date.now();
-        const seen = stableDom.get(candidate.src) || { firstSeen: now, count: 0 };
+        const key = `${candidate.src}|${candidate.width}x${candidate.height}`;
+        const seen = stableDom.get(key) || { firstSeen: now, count: 0 };
         seen.count += 1;
-        stableDom.set(candidate.src, seen);
+        stableDom.set(key, seen);
         if (seen.count < 2 || now - seen.firstSeen < DOM_STABLE_MS) continue;
 
         try {
           const saved = await this.saveGeneratedAsset(page, candidate.src, this.projects.getProjectDir(projectId));
           const savedBytes = fs.readFileSync(saved.savePath);
           const referenceCheck = await visuallyMatchesReference(savedBytes, referencePath);
-          if (referenceCheck.match) {
+          if (referenceCheck.match || !Number.isFinite(referenceCheck.difference)) {
             fs.rmSync(saved.savePath, { force: true });
             excludedSources.add(candidate.src);
             warnedReference = true;
@@ -290,6 +215,10 @@ ChatGPTController.prototype.captureGeneratedImage = async function captureGenera
           return { ok: true, path: saved.savePath, method: 'guarded-assistant-image' };
         } catch (error) {
           lastError = error;
+          if (error.code === 'REFERENCE_IMAGE_FALSE_POSITIVE') {
+            excludedSources.add(candidate.src);
+            warnedReference = true;
+          }
         }
       }
     }
@@ -322,5 +251,6 @@ ChatGPTController.prototype.captureGeneratedImage = async function captureGenera
 module.exports = {
   normalizedImageDifference,
   visuallyMatchesReference,
-  REFERENCE_VISUAL_DIFF_MAX
+  REFERENCE_VISUAL_DIFF_MAX,
+  collectAssistantImages
 };
