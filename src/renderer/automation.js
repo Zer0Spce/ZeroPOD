@@ -218,7 +218,7 @@ async function startAutomationV2() {
       return;
     }
     automationLog(`Starting full automation for ${snapshot.rows.length} job${snapshot.rows.length === 1 ? '' : 's'} · 1 → ${snapshot.rows.length}.`, 'warn');
-    await window.zeroPOD.automation.start();
+    await window.zeroPOD.automation.start({ useAmazonSourceSeo: document.getElementById('automationAmazonSeoV2')?.checked === true });
     await refreshAutomationListV2();
   } catch (error) {
     automationLog(`Could not start queue: ${error.message || error}`, 'error');
