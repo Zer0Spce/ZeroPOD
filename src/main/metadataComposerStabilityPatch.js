@@ -99,17 +99,23 @@ async function fillStableMetadataPrompt(controller, page, prompt, timeoutMs = 10
   let lastError = null;
   const marker = prompt.split('\n')[0];
   const minimumLength = Math.min(prompt.length * 0.75, 240);
+  // In explicit Amazon mode, checking just the first line is insufficient:
+  // verify the full scraped evidence and remaining instructions survived paste.
+  const strictAmazon = marker === 'AMAZON LINK TITLE + TAGS + SEO MODE';
+  const compact = value => String(value || '').replace(/\s+/g, ' ').trim();
+  const isComplete = value => value.includes(marker) && value.length >= minimumLength
+    && (!strictAmazon || compact(value) === compact(prompt));
 
   while (Date.now() - started < timeoutMs) {
     try {
       await controller.chat.fillPrompt(page, prompt);
       await wait(180);
       let value = await composerText(controller, page);
-      if (!value.includes(marker) || value.length < minimumLength) throw new Error('metadata prompt did not remain in the composer');
+      if (!isComplete(value)) throw new Error('metadata prompt or verified Amazon evidence did not remain in the composer');
 
       await wait(320);
       value = await composerText(controller, page);
-      if (value.includes(marker) && value.length >= minimumLength) {
+      if (isComplete(value)) {
         return controller.chat.composerLocator(page);
       }
       throw new Error('metadata prompt disappeared after ChatGPT refreshed the composer');
