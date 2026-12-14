@@ -131,7 +131,7 @@
       </label>
       <label style="margin-top:10px">
         <input id="automationAmazonSeoV2" type="checkbox" ${localStorage.getItem(AMAZON_SEO_KEY) === 'true' ? 'checked' : ''} />
-        <span><strong>Use Amazon Link Title + Tags + SEO</strong><span>Fetch public Amazon listing data for the Redbubble SEO title and tags. Description stays skipped on Redbubble. Applied when starting a new queue run; if the listing is unavailable, use the normal POD WINNER workflow.</span></span>
+        <span><strong>Use Amazon Link Title + Tags + SEO</strong><span>Fetch public Amazon listing data for the Redbubble SEO title and tags. Description stays skipped on Redbubble. Applies to the next metadata step, including resumed queues. If Amazon cannot be read, the row stops for retry instead of using generic SEO.</span></span>
       </label>
       <div class="az-source-hint">Reference image is optional. If a row has only an Amazon/source URL, ZeroPOD fetches the reference image automatically before the queue starts.</div>`;
     controls.insertAdjacentElement('beforebegin', wrapper);
@@ -139,7 +139,17 @@
     const checkbox = document.getElementById('automationNewChatV2');
     checkbox.addEventListener('change', () => localStorage.setItem(STORAGE_KEY, String(checkbox.checked)));
     const seoCheckbox = document.getElementById('automationAmazonSeoV2');
-    seoCheckbox.addEventListener('change', () => localStorage.setItem(AMAZON_SEO_KEY, String(seoCheckbox.checked)));
+    seoCheckbox.addEventListener('change', async () => {
+      const enabled = seoCheckbox.checked;
+      try {
+        await window.zeroPOD.automation.setAmazonSeo(enabled);
+        localStorage.setItem(AMAZON_SEO_KEY, String(enabled));
+        log(enabled ? 'Amazon source SEO enabled for next metadata step.' : 'Amazon source SEO disabled; normal POD WINNER selected.', 'ok');
+      } catch (error) {
+        seoCheckbox.checked = !enabled;
+        log('Could not apply Amazon SEO setting: ' + (error.message || error), 'error');
+      }
+    });
 
     startButton.addEventListener('click', (event) => {
       event.preventDefault();
