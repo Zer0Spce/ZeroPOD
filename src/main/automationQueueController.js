@@ -288,7 +288,7 @@ class AutomationQueueController {
 
     if (['approved-image', 'metadata-recovery-needed'].includes(project.status)) {
       this.markRunning(row.id, 'Generating POD WINNER metadata', 'metadata-generation');
-      await this.metadata.generate(project.id);
+      await this.metadata.generate(project.id, { useAmazonSourceSeo: this.store.read().useAmazonSourceSeo === true && row.targets?.redbubble !== false });
       return;
     }
     if (['metadata-ready', 'vectorizer-recovery-needed'].includes(project.status)) {
