@@ -109,6 +109,7 @@ contextBridge.exposeInMainWorld('zeroPOD', {
     clearCompleted: () => ipcRenderer.invoke('automation:clear-completed'),
     clearFailed: () => ipcRenderer.invoke('automation:clear-failed'),
     start: (options = {}) => ipcRenderer.invoke('automation:start', options),
+    setAmazonSeo: (enabled) => ipcRenderer.invoke('automation:amazon-seo', enabled),
     pause: () => ipcRenderer.invoke('automation:pause'),
     stop: () => ipcRenderer.invoke('automation:stop'),
     forceStop: () => ipcRenderer.invoke('automation:force-stop'),
