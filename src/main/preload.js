@@ -108,7 +108,7 @@ contextBridge.exposeInMainWorld('zeroPOD', {
     remove: (rowId) => ipcRenderer.invoke('automation:remove', rowId),
     clearCompleted: () => ipcRenderer.invoke('automation:clear-completed'),
     clearFailed: () => ipcRenderer.invoke('automation:clear-failed'),
-    start: () => ipcRenderer.invoke('automation:start'),
+    start: (options = {}) => ipcRenderer.invoke('automation:start', options),
     pause: () => ipcRenderer.invoke('automation:pause'),
     stop: () => ipcRenderer.invoke('automation:stop'),
     forceStop: () => ipcRenderer.invoke('automation:force-stop'),
