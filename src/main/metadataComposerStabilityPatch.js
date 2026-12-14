@@ -1,4 +1,5 @@
 const fs = require('fs');
+const { scrapeAmazonListing, appendAmazonEvidence } = require('./amazonSourceSeo');
 const { MetadataController } = require('./metadataController');
 const { automationError } = require('./automationUtils');
 
@@ -98,17 +99,23 @@ async function fillStableMetadataPrompt(controller, page, prompt, timeoutMs = 10
   let lastError = null;
   const marker = prompt.split('\n')[0];
   const minimumLength = Math.min(prompt.length * 0.75, 240);
+  // In explicit Amazon mode, checking just the first line is insufficient:
+  // verify the full scraped evidence and remaining instructions survived paste.
+  const strictAmazon = marker === 'AMAZON LINK TITLE + TAGS + SEO MODE';
+  const compact = value => String(value || '').replace(/\s+/g, ' ').trim();
+  const isComplete = value => value.includes(marker) && value.length >= minimumLength
+    && (!strictAmazon || compact(value) === compact(prompt));
 
   while (Date.now() - started < timeoutMs) {
     try {
       await controller.chat.fillPrompt(page, prompt);
       await wait(180);
       let value = await composerText(controller, page);
-      if (!value.includes(marker) || value.length < minimumLength) throw new Error('metadata prompt did not remain in the composer');
+      if (!isComplete(value)) throw new Error('metadata prompt or verified Amazon evidence did not remain in the composer');
 
       await wait(320);
       value = await composerText(controller, page);
-      if (value.includes(marker) && value.length >= minimumLength) {
+      if (isComplete(value)) {
         return controller.chat.composerLocator(page);
       }
       throw new Error('metadata prompt disappeared after ChatGPT refreshed the composer');
@@ -121,7 +128,7 @@ async function fillStableMetadataPrompt(controller, page, prompt, timeoutMs = 10
   throw new Error(`ChatGPT is ready, but ZeroPOD could not keep the metadata prompt in the composer. ${lastError?.message || ''}`.trim());
 }
 
-MetadataController.prototype.generate = async function generateWithStableComposer(projectId) {
+MetadataController.prototype.generate = async function generateWithStableComposer(projectId, options = {}) {
   const project = this.projects.read(projectId);
   if (!['approved-image', 'metadata-ready', 'metadata-recovery-needed'].includes(project.status)) {
     throw new Error('Image must pass review before generating metadata.');
@@ -132,12 +139,23 @@ MetadataController.prototype.generate = async function generateWithStableCompose
   if (!approvedPath || !fs.existsSync(approvedPath)) throw new Error('Approved design image is missing.');
 
   try {
+    let listing = null;
+    if (options.useAmazonSourceSeo === true) {
+      try {
+        listing = await scrapeAmazonListing(project.sourceUrl, () => require('./sourceImageIpc').resolver.ensureContext());
+      } catch (error) {
+        throw new Error('Amazon SEO scraping failed; no generic metadata was submitted. Retry with the Amazon listing available or explicitly disable Amazon SEO. ' + (error.message || error));
+      }
+      this.projects.update(projectId, { amazonSourceSeoEvidence: listing });
+      this.projects.addActivity(projectId, { type: 'metadata', label: 'Amazon source SEO verified', details: { asin: listing.asin, title: listing.title, keywordOrigin: listing.keywordOrigin } });
+      options.onSourceReady?.(listing);
+    }
     const { page } = await this.sessions.ensureService('chatgpt');
     await page.bringToFront();
     await this.chat.openPreferredThread(page);
     await this.chat.ensureReady(page);
 
-    if (project.status === 'metadata-recovery-needed') {
+    if (project.status === 'metadata-recovery-needed' && options.useAmazonSourceSeo !== true) {
       const existing = await this.consumeVisibleMetadata(page);
       if (existing?.metadata) return this.saveMetadata(projectId, project, existing.metadata);
     }
@@ -146,7 +164,8 @@ MetadataController.prototype.generate = async function generateWithStableCompose
 
     const baselineAssistant = await this.assistantSnapshot(page);
     const baselineUsers = await this.userTurnCount(page);
-    const prompt = this.buildPrompt(project);
+    const originalPrompt = this.buildPrompt(project);
+    const prompt = options.useAmazonSourceSeo === true ? appendAmazonEvidence(originalPrompt, listing) : originalPrompt;
 
     // IMPORTANT: metadata is a text-only follow-up in the same ChatGPT thread.
     // The approved design is the most recent generated image in this conversation.
@@ -174,7 +193,9 @@ MetadataController.prototype.generate = async function generateWithStableCompose
       'chatgpt',
       'metadata',
       error,
-      'Keep the current ChatGPT thread open and press Retry Metadata. ZeroPOD will consume valid JSON already visible; otherwise it will send a text-only metadata request using the most recent approved design already in the conversation.'
+      options.useAmazonSourceSeo === true
+        ? 'Retry the row with Amazon SEO enabled after the listing is available. No generic fallback is permitted in this mode.'
+        : 'Keep the current ChatGPT thread open and press Retry Metadata. ZeroPOD will consume valid JSON already visible; otherwise it will send a text-only metadata request using the most recent approved design already in the conversation.'
     );
     this.projects.update(projectId, { status: 'metadata-recovery-needed', metadataError: recovery });
     throw new Error(recovery.message);

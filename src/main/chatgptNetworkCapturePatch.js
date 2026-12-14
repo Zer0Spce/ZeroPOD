@@ -31,30 +31,35 @@ function responseScore(url, metadata, bytes) {
 function installObserver(page) {
   let observer = observers.get(page);
   if (observer) return observer;
-  observer = { assets: [], generationStartedAt: 0, seen: new Set() };
+  observer = { assets: [], generationStartedAt: 0, seen: new Set(), requests: new WeakMap(), epoch:0 };
+  const onRequest=request=>{if(observer.generationStartedAt)observer.requests.set(request,{at:Date.now(),epoch:observer.epoch});};
+  page.on('request',onRequest);
   const onResponse = async (response) => {
     try {
       if (!observer.generationStartedAt) return;
+      const record=observer.requests.get(response.request());
+      if(!record||record.epoch!==observer.epoch)return;
       const url = response.url();
-      if (observer.seen.has(url)) return;
       const headers = response.headers();
       const contentType = headers['content-type'] || '';
       const likelyImage = /^image\//i.test(contentType) || /oaiusercontent\.com|backend-api.*(?:file|image)|imagegen|dall/i.test(url);
       if (!likelyImage || response.status() < 200 || response.status() >= 300) return;
       const body = await response.body().catch(() => null);
-      if (!body || body.length < 50000) return;
+      if (!body || body.length < 1024 || record.epoch!==observer.epoch) return;
       const format = sniffImage(body, contentType);
       if (!format) return;
       const metadata = await sharp(body, { failOn: 'error' }).metadata().catch(() => null);
       if (!metadata?.width || !metadata?.height || metadata.width < 384 || metadata.height < 384) return;
+      if(record.epoch!==observer.epoch)return;
       observer.seen.add(url);
-      observer.assets.push({ url, body, format, metadata, score: responseScore(url, metadata, body.length), at: Date.now() });
-      observer.assets.sort((a, b) => b.score - a.score);
-      observer.assets = observer.assets.slice(0, 12);
+      observer.assets=observer.assets.filter(asset=>asset.url!==url);
+      observer.assets.push({url,body,format,metadata,score:responseScore(url,metadata,body.length),at:Date.now(),requestAt:record.at});
+      // Keep recent final responses, including tiny clean POD artwork.
+      observer.assets=observer.assets.slice(-24);
     } catch {}
   };
   page.on('response', onResponse);
-  observer.dispose = () => page.off('response', onResponse);
+  observer.dispose = () => {page.off('response',onResponse);page.off('request',onRequest);};
   observers.set(page, observer);
   page.once('close', observer.dispose);
   return observer;
@@ -66,6 +71,7 @@ ChatGPTController.prototype.snapshotAssistantState = async function snapshotAssi
   observer.assets = [];
   observer.seen.clear();
   observer.generationStartedAt = 0;
+  observer.epoch++;
   const baseline = await originalSnapshot.call(this, page);
   return { ...baseline, networkObserver: observer };
 };
@@ -75,9 +81,10 @@ ChatGPTController.prototype.sendPrompt = async function sendPromptWithNetworkCap
   const observer = installObserver(page);
   observer.assets = [];
   observer.seen.clear();
-  const result = await originalSendPrompt.call(this, page, composer);
+  observer.epoch++;
   observer.generationStartedAt = Date.now();
-  return result;
+  try{return await originalSendPrompt.call(this,page,composer);}
+  catch(error){observer.generationStartedAt=0;observer.epoch++;throw error;}
 };
 
 async function saveNetworkAsset(controller, projectId, asset) {

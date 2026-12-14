@@ -1,5 +1,6 @@
 (() => {
   const STORAGE_KEY = 'zeropod.automation.newChat.v1';
+  const AMAZON_SEO_KEY = 'zeropod.automation.amazonSourceSeo.v1';
   let interceptBusy = false;
 
   function log(message, kind = '') {
@@ -63,7 +64,7 @@
       return;
     }
     log(`Starting full automation for ${snapshot.rows.length} job${snapshot.rows.length === 1 ? '' : 's'} · 1 → ${snapshot.rows.length}.`, 'warn');
-    await window.zeroPOD.automation.start();
+    await window.zeroPOD.automation.start({ useAmazonSourceSeo: document.getElementById('automationAmazonSeoV2')?.checked === true });
     if (typeof window.refreshAutomationListV2 === 'function') await window.refreshAutomationListV2();
     if (button) button.disabled = false;
   }
@@ -128,11 +129,27 @@
         <input id="automationNewChatV2" type="checkbox" ${checked ? 'checked' : ''} />
         <span><strong>New Chat</strong><span>Start this Automation run in one fresh ChatGPT conversation. All rows reuse that same new chat; ZeroPOD does not create a new chat for every row.</span></span>
       </label>
+      <label style="margin-top:10px">
+        <input id="automationAmazonSeoV2" type="checkbox" ${localStorage.getItem(AMAZON_SEO_KEY) === 'true' ? 'checked' : ''} />
+        <span><strong>Use Amazon Link Title + Tags + SEO</strong><span>Fetch public Amazon listing data for the Redbubble SEO title and tags. Description stays skipped on Redbubble. Applies to the next metadata step, including resumed queues. If Amazon cannot be read, the row stops for retry instead of using generic SEO.</span></span>
+      </label>
       <div class="az-source-hint">Reference image is optional. If a row has only an Amazon/source URL, ZeroPOD fetches the reference image automatically before the queue starts.</div>`;
     controls.insertAdjacentElement('beforebegin', wrapper);
 
     const checkbox = document.getElementById('automationNewChatV2');
     checkbox.addEventListener('change', () => localStorage.setItem(STORAGE_KEY, String(checkbox.checked)));
+    const seoCheckbox = document.getElementById('automationAmazonSeoV2');
+    seoCheckbox.addEventListener('change', async () => {
+      const enabled = seoCheckbox.checked;
+      try {
+        await window.zeroPOD.automation.setAmazonSeo(enabled);
+        localStorage.setItem(AMAZON_SEO_KEY, String(enabled));
+        log(enabled ? 'Amazon source SEO enabled for next metadata step.' : 'Amazon source SEO disabled; normal POD WINNER selected.', 'ok');
+      } catch (error) {
+        seoCheckbox.checked = !enabled;
+        log('Could not apply Amazon SEO setting: ' + (error.message || error), 'error');
+      }
+    });
 
     startButton.addEventListener('click', (event) => {
       event.preventDefault();
