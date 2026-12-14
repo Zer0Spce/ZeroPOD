@@ -133,12 +133,23 @@ MetadataController.prototype.generate = async function generateWithStableCompose
   if (!approvedPath || !fs.existsSync(approvedPath)) throw new Error('Approved design image is missing.');
 
   try {
+    let listing = null;
+    if (options.useAmazonSourceSeo === true) {
+      try {
+        listing = await scrapeAmazonListing(project.sourceUrl, () => require('./sourceImageIpc').resolver.ensureContext());
+      } catch (error) {
+        throw new Error('Amazon SEO scraping failed; no generic metadata was submitted. Retry with the Amazon listing available or explicitly disable Amazon SEO. ' + (error.message || error));
+      }
+      this.projects.update(projectId, { amazonSourceSeoEvidence: listing });
+      this.projects.addActivity(projectId, { type: 'metadata', label: 'Amazon source SEO verified', details: { asin: listing.asin, title: listing.title, keywordOrigin: listing.keywordOrigin } });
+      options.onSourceReady?.(listing);
+    }
     const { page } = await this.sessions.ensureService('chatgpt');
     await page.bringToFront();
     await this.chat.openPreferredThread(page);
     await this.chat.ensureReady(page);
 
-    if (project.status === 'metadata-recovery-needed') {
+    if (project.status === 'metadata-recovery-needed' && options.useAmazonSourceSeo !== true) {
       const existing = await this.consumeVisibleMetadata(page);
       if (existing?.metadata) return this.saveMetadata(projectId, project, existing.metadata);
     }
@@ -147,17 +158,8 @@ MetadataController.prototype.generate = async function generateWithStableCompose
 
     const baselineAssistant = await this.assistantSnapshot(page);
     const baselineUsers = await this.userTurnCount(page);
-    let prompt = this.buildPrompt(project);
-    if (options.useAmazonSourceSeo === true) {
-      try {
-        const listing = await scrapeAmazonListing(project.sourceUrl, () => require('./sourceImageIpc').resolver.ensureContext());
-        prompt = appendAmazonEvidence(prompt, listing);
-        this.projects.addActivity(projectId, { type: 'metadata', label: 'Amazon source SEO: public listing evidence fetched', details: { asin: listing.asin } });
-      } catch (error) {
-        console.warn('[ZeroPOD] Amazon source SEO unavailable; using normal POD WINNER metadata:', error.message);
-        this.projects.addActivity(projectId, { type: 'metadata', label: 'Amazon source SEO unavailable; normal POD WINNER fallback', details: String(error.message || error) });
-      }
-    }
+    const originalPrompt = this.buildPrompt(project);
+    const prompt = options.useAmazonSourceSeo === true ? appendAmazonEvidence(originalPrompt, listing) : originalPrompt;
 
     // IMPORTANT: metadata is a text-only follow-up in the same ChatGPT thread.
     // The approved design is the most recent generated image in this conversation.
@@ -185,7 +187,9 @@ MetadataController.prototype.generate = async function generateWithStableCompose
       'chatgpt',
       'metadata',
       error,
-      'Keep the current ChatGPT thread open and press Retry Metadata. ZeroPOD will consume valid JSON already visible; otherwise it will send a text-only metadata request using the most recent approved design already in the conversation.'
+      options.useAmazonSourceSeo === true
+        ? 'Retry the row with Amazon SEO enabled after the listing is available. No generic fallback is permitted in this mode.'
+        : 'Keep the current ChatGPT thread open and press Retry Metadata. ZeroPOD will consume valid JSON already visible; otherwise it will send a text-only metadata request using the most recent approved design already in the conversation.'
     );
     this.projects.update(projectId, { status: 'metadata-recovery-needed', metadataError: recovery });
     throw new Error(recovery.message);
