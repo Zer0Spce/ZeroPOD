@@ -287,8 +287,9 @@ class AutomationQueueController {
     }
 
     if (['approved-image', 'metadata-recovery-needed'].includes(project.status)) {
-      this.markRunning(row.id, 'Generating POD WINNER metadata', 'metadata-generation');
-      await this.metadata.generate(project.id, { useAmazonSourceSeo: this.store.read().useAmazonSourceSeo === true && row.targets?.redbubble !== false });
+      const useAmazonSourceSeo = this.store.read().useAmazonSourceSeo === true && row.targets?.redbubble !== false;
+      this.markRunning(row.id, useAmazonSourceSeo ? 'Scraping Amazon title + tags + SEO' : 'Generating POD WINNER metadata', 'metadata-generation');
+      await this.metadata.generate(project.id, { useAmazonSourceSeo, onSourceReady: (listing) => this.markRunning(row.id, 'Amazon SEO verified · ' + listing.asin + ' · generating metadata', 'metadata-generation') });
       return;
     }
     if (['metadata-ready', 'vectorizer-recovery-needed'].includes(project.status)) {
