@@ -15,6 +15,7 @@ class AutomationQueueStore {
   emptyState() {
     return {
       state: 'stopped',
+      useAmazonSourceSeo: false,
       rows: [],
       updatedAt: null,
       recovery: null,
@@ -25,6 +26,7 @@ class AutomationQueueStore {
   normalize(parsed = {}) {
     return {
       state: parsed.state || 'stopped',
+      useAmazonSourceSeo: parsed.useAmazonSourceSeo === true,
       rows: Array.isArray(parsed.rows) ? parsed.rows : [],
       updatedAt: parsed.updatedAt || null,
       recovery: parsed.recovery || null,
