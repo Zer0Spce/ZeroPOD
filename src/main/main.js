@@ -205,10 +205,14 @@ app.whenReady().then(async () => {
   ipcMain.handle('automation:move', (_event, { rowIds, direction }) => automationStore.moveRows(rowIds, direction));
   ipcMain.handle('automation:remove', (_event, rowId) => automation.removeRow(rowId));
   ipcMain.handle('automation:clear-completed', () => automation.clearCompleted());
+  ipcMain.handle('automation:amazon-seo', (_event, enabled) => {
+    const snapshot = automationStore.read();
+    return automationStore.setState(snapshot.state, { useAmazonSourceSeo: enabled === true });
+  });
   ipcMain.handle('automation:start', async (_event, options = {}) => {
     const snapshot = automationStore.read();
-    if (snapshot.state !== 'paused' && snapshot.state !== 'running') {
-      automationStore.setState(snapshot.state, { useAmazonSourceSeo: options?.useAmazonSourceSeo === true });
+    if (typeof options?.useAmazonSourceSeo === 'boolean') {
+      automationStore.setState(snapshot.state, { useAmazonSourceSeo: options.useAmazonSourceSeo });
     }
     // Do not open/test every service up front. The queue validates the service needed by
     // the current stage when that stage begins, so Start Queue no longer launches idle browsers.
