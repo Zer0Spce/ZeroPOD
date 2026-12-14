@@ -1,4 +1,5 @@
 const fs = require('fs');
+const { scrapeAmazonListing, appendAmazonEvidence } = require('./amazonSourceSeo');
 const { MetadataController } = require('./metadataController');
 const { automationError } = require('./automationUtils');
 
@@ -121,7 +122,7 @@ async function fillStableMetadataPrompt(controller, page, prompt, timeoutMs = 10
   throw new Error(`ChatGPT is ready, but ZeroPOD could not keep the metadata prompt in the composer. ${lastError?.message || ''}`.trim());
 }
 
-MetadataController.prototype.generate = async function generateWithStableComposer(projectId) {
+MetadataController.prototype.generate = async function generateWithStableComposer(projectId, options = {}) {
   const project = this.projects.read(projectId);
   if (!['approved-image', 'metadata-ready', 'metadata-recovery-needed'].includes(project.status)) {
     throw new Error('Image must pass review before generating metadata.');
@@ -146,7 +147,17 @@ MetadataController.prototype.generate = async function generateWithStableCompose
 
     const baselineAssistant = await this.assistantSnapshot(page);
     const baselineUsers = await this.userTurnCount(page);
-    const prompt = this.buildPrompt(project);
+    let prompt = this.buildPrompt(project);
+    if (options.useAmazonSourceSeo === true) {
+      try {
+        const listing = await scrapeAmazonListing(project.sourceUrl, () => require('./sourceImageIpc').resolver.ensureContext());
+        prompt = appendAmazonEvidence(prompt, listing);
+        this.projects.addActivity(projectId, { type: 'metadata', label: 'Amazon source SEO: public listing evidence fetched', details: { asin: listing.asin } });
+      } catch (error) {
+        console.warn('[ZeroPOD] Amazon source SEO unavailable; using normal POD WINNER metadata:', error.message);
+        this.projects.addActivity(projectId, { type: 'metadata', label: 'Amazon source SEO unavailable; normal POD WINNER fallback', details: String(error.message || error) });
+      }
+    }
 
     // IMPORTANT: metadata is a text-only follow-up in the same ChatGPT thread.
     // The approved design is the most recent generated image in this conversation.
